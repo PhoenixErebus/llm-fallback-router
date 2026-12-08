@@ -81,5 +81,10 @@ python -m unittest discover -v
 - [ ] Per-model cost estimation and daily budget caps
 - [ ] PyPI package release
 
+
+
+
+<p align="center"><i>— Phoenix who?</i></p>
+
 ## Contributing
 Issues, bug reports, and pull requests are welcome. Licensed under the [MIT License](LICENSE).
