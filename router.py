@@ -1,13 +1,20 @@
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+import hashlib
 import json
 import os
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+
+__version__ = "0.3.0"
+__author__ = "PhoenixErebus — Phoenix who?"
 
 
 class AllProvidersFailedError(RuntimeError):
-    """Raised when every configured LLM provider fails or is on cooldown."""
+    """Raised when every configured LLM provider fails, exceeds budget, or is on cooldown."""
 
     def __init__(self, errors: Dict[str, str]):
         self.errors = errors
@@ -16,7 +23,7 @@ class AllProvidersFailedError(RuntimeError):
 
 
 class FallbackRouter:
-    """Zero-dependency LLM router with fallback, backoff, streaming, and metrics."""
+    """Zero-dependency LLM router with fallback, Retry-After backoff, caching, budgets, and streaming."""
 
     def __init__(
         self,
@@ -25,15 +32,21 @@ class FallbackRouter:
         max_cooldown_seconds: int = 600,
         local_first: bool = True,
         default_timeout: int = 30,
+        cache_ttl_seconds: int = 0,
+        max_budget_usd: Optional[float] = None,
     ):
         self.cooldown_seconds = cooldown_seconds
         self.max_cooldown_seconds = max_cooldown_seconds
         self.local_first = local_first
         self.default_timeout = default_timeout
+        self.cache_ttl_seconds = cache_ttl_seconds
+        self.max_budget_usd = max_budget_usd
         self.providers = self._order_providers(providers)
 
         self._cooldowns: Dict[str, float] = {}
         self._failure_counts: Dict[str, int] = {}
+        self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._cache_hits: int = 0
         self._stats: Dict[str, Dict[str, Any]] = {
             p["name"]: {
                 "requests": 0,
@@ -41,6 +54,7 @@ class FallbackRouter:
                 "failures": 0,
                 "total_tokens": 0,
                 "total_latency_ms": 0.0,
+                "estimated_cost_usd": 0.0,
             }
             for p in self.providers
         }
@@ -56,6 +70,8 @@ class FallbackRouter:
             max_cooldown_seconds=cfg.get("max_cooldown_seconds", 600),
             local_first=cfg.get("local_first", True),
             default_timeout=cfg.get("default_timeout", 30),
+            cache_ttl_seconds=cfg.get("cache_ttl_seconds", 0),
+            max_budget_usd=cfg.get("max_budget_usd"),
         )
 
     @staticmethod
@@ -75,6 +91,54 @@ class FallbackRouter:
         total_chars = sum(len(m.get("content", "")) for m in messages)
         return max(1, total_chars // 4)
 
+    @staticmethod
+    def _parse_retry_after(headers: Any) -> Optional[float]:
+        """Parse numeric seconds or HTTP-date from a Retry-After response header."""
+        if not headers:
+            return None
+        value = headers.get("Retry-After") or headers.get("retry-after")
+        if not value:
+            return None
+        try:
+            seconds = float(value)
+            return seconds if seconds > 0 else None
+        except (TypeError, ValueError):
+            pass
+        try:
+            dt = parsedate_to_datetime(str(value))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = dt.timestamp() - time.time()
+            return delta if delta > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _calculate_cost(provider: Dict[str, Any], usage: Dict[str, Any]) -> float:
+        prompt_tokens = usage.get("prompt_tokens", 0)
+        completion_tokens = usage.get("completion_tokens", 0)
+        total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+        in_rate = provider.get("cost_per_1k_input")
+        out_rate = provider.get("cost_per_1k_output")
+        if in_rate is not None or out_rate is not None:
+            cost = (prompt_tokens / 1000.0) * float(in_rate or 0.0)
+            cost += (completion_tokens / 1000.0) * float(out_rate or 0.0)
+            return round(cost, 6)
+        flat_rate = provider.get("cost_per_1k_tokens", 0.0)
+        return round((total_tokens / 1000.0) * float(flat_rate), 6)
+
+    @staticmethod
+    def _cache_key(
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: Optional[int],
+    ) -> str:
+        payload = json.dumps(
+            {"messages": messages, "temperature": temperature, "max_tokens": max_tokens},
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
     def _resolve_api_key(self, provider: Dict[str, Any]) -> Optional[str]:
         if provider.get("api_key"):
             return str(provider["api_key"])
@@ -83,14 +147,35 @@ class FallbackRouter:
             return os.environ.get(env_var)
         return None
 
-    def mark_failed(self, provider_name: str) -> float:
-        """Apply exponential backoff cooldown to a failing provider."""
+    def total_spend_usd(self) -> float:
+        """Return total estimated USD spend across all providers."""
+        return round(sum(s["estimated_cost_usd"] for s in self._stats.values()), 6)
+
+    def _within_budget(self, provider: Dict[str, Any]) -> bool:
+        if self.max_budget_usd is not None and self.total_spend_usd() >= self.max_budget_usd:
+            return False
+        provider_cap = provider.get("max_budget_usd")
+        if provider_cap is not None:
+            spent = self._stats.get(provider["name"], {}).get("estimated_cost_usd", 0.0)
+            if spent >= float(provider_cap):
+                return False
+        return True
+
+    def mark_failed(
+        self,
+        provider_name: str,
+        retry_after: Optional[float] = None,
+    ) -> float:
+        """Apply Retry-After or exponential backoff cooldown to a failing provider."""
         failures = self._failure_counts.get(provider_name, 0) + 1
         self._failure_counts[provider_name] = failures
-        delay = min(
-            self.cooldown_seconds * (2 ** (failures - 1)),
-            self.max_cooldown_seconds,
-        )
+        if retry_after is not None and retry_after > 0:
+            delay = min(float(retry_after), float(self.max_cooldown_seconds))
+        else:
+            delay = min(
+                self.cooldown_seconds * (2 ** (failures - 1)),
+                self.max_cooldown_seconds,
+            )
         self._cooldowns[provider_name] = time.time() + delay
         if provider_name in self._stats:
             self._stats[provider_name]["failures"] += 1
@@ -101,8 +186,9 @@ class FallbackRouter:
         provider_name: str,
         latency_ms: float = 0.0,
         tokens: int = 0,
+        cost_usd: float = 0.0,
     ) -> None:
-        """Reset failure streak and record latency/token telemetry."""
+        """Reset failure streak and record latency, token, and cost telemetry."""
         self._failure_counts[provider_name] = 0
         self._cooldowns.pop(provider_name, None)
         if provider_name in self._stats:
@@ -110,6 +196,16 @@ class FallbackRouter:
             stat["successes"] += 1
             stat["total_latency_ms"] += latency_ms
             stat["total_tokens"] += tokens
+            stat["estimated_cost_usd"] = round(stat["estimated_cost_usd"] + cost_usd, 6)
+
+    def reset_cooldowns(self) -> None:
+        """Immediately clear all active provider cooldowns and failure streaks."""
+        self._cooldowns.clear()
+        self._failure_counts.clear()
+
+    def clear_cache(self) -> None:
+        """Clear all cached responses."""
+        self._cache.clear()
 
     def is_available(self, provider_name: str) -> bool:
         """Return True if the provider is outside its cooldown window."""
@@ -120,11 +216,13 @@ class FallbackRouter:
         estimated_tokens: int = 0,
         exclude: Optional[set] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Pick the highest-priority available provider that fits the prompt."""
+        """Pick the highest-priority available provider that fits prompt size and budget."""
         excluded = exclude or set()
         for provider in self.providers:
             name = provider["name"]
             if name in excluded or not self.is_available(name):
+                continue
+            if not self._within_budget(provider):
                 continue
             max_ctx = provider.get("max_context")
             if max_ctx and estimated_tokens > max_ctx:
@@ -140,7 +238,10 @@ class FallbackRouter:
     ) -> urllib.request.Request:
         base_url = provider["base_url"].rstrip("/")
         url = f"{base_url}/{endpoint.lstrip('/')}"
-        headers = {"Content-Type": "application/json", "User-Agent": "llm-fallback-router/0.2"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"llm-fallback-router/{__version__} (Phoenix who?)",
+        }
         api_key = self._resolve_api_key(provider)
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -162,8 +263,20 @@ class FallbackRouter:
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        use_cache: bool = True,
     ) -> Dict[str, Any]:
-        """Send a chat completion request with automatic provider fallback."""
+        """Send a chat completion request with caching and automatic provider fallback."""
+        cache_key = None
+        if use_cache and self.cache_ttl_seconds > 0:
+            cache_key = self._cache_key(messages, temperature, max_tokens)
+            cached_entry = self._cache.get(cache_key)
+            if cached_entry and time.time() < cached_entry[0]:
+                self._cache_hits += 1
+                hit = dict(cached_entry[1])
+                hit["cached"] = True
+                hit["latency_ms"] = 0.0
+                return hit
+
         estimated_tokens = self._estimate_tokens(messages)
         attempted: set = set()
         errors: Dict[str, str] = {}
@@ -195,31 +308,44 @@ class FallbackRouter:
                 content = raw["choices"][0]["message"]["content"]
                 usage = raw.get("usage", {})
                 total_tokens = usage.get("total_tokens", 0)
-                self.mark_success(name, latency_ms=latency_ms, tokens=total_tokens)
-                return {
+                cost_usd = self._calculate_cost(provider, usage)
+                self.mark_success(
+                    name,
+                    latency_ms=latency_ms,
+                    tokens=total_tokens,
+                    cost_usd=cost_usd,
+                )
+                result = {
                     "provider": name,
                     "model": provider["model"],
                     "content": content,
                     "usage": usage,
                     "latency_ms": latency_ms,
+                    "estimated_cost_usd": cost_usd,
+                    "cached": False,
                     "raw": raw,
                 }
+                if cache_key is not None:
+                    self._cache[cache_key] = (time.time() + self.cache_ttl_seconds, dict(result))
+                return result
             except urllib.error.HTTPError as exc:
-                self.mark_failed(name)
-                errors[name] = f"HTTP {exc.code}: {exc.reason}"
+                retry_after = self._parse_retry_after(getattr(exc, "headers", None))
+                self.mark_failed(name, retry_after=retry_after)
+                suffix = f" (Retry-After: {retry_after:.0f}s)" if retry_after else ""
+                errors[name] = f"HTTP {exc.code}: {exc.reason}{suffix}"
             except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
                 self.mark_failed(name)
                 errors[name] = str(exc)
 
         raise AllProvidersFailedError(errors or {"router": "No eligible providers available"})
 
-    def chat_stream(
+    def chat_stream_events(
         self,
         messages: List[Dict[str, str]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
-    ) -> Iterator[str]:
-        """Stream response tokens over SSE with automatic fallback before stream starts."""
+    ) -> Iterator[Tuple[str, str, str]]:
+        """Yield (provider_name, model_name, raw_sse_json) tuples with pre-stream fallback."""
         estimated_tokens = self._estimate_tokens(messages)
         attempted: set = set()
         errors: Dict[str, str] = {}
@@ -246,6 +372,7 @@ class FallbackRouter:
                 payload["max_tokens"] = max_tokens
 
             start = time.perf_counter()
+            yielded = False
             try:
                 req = self._build_request(provider, "chat/completions", payload)
                 timeout = provider.get("timeout", self.default_timeout)
@@ -257,18 +384,41 @@ class FallbackRouter:
                         data_str = line[6:]
                         if data_str == "[DONE]":
                             break
-                        chunk = json.loads(data_str)
-                        delta = chunk["choices"][0].get("delta", {})
-                        if "content" in delta and delta["content"]:
-                            yield delta["content"]
+                        yielded = True
+                        yield name, provider["model"], data_str
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 self.mark_success(name, latency_ms=latency_ms)
                 return
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+            except urllib.error.HTTPError as exc:
+                retry_after = self._parse_retry_after(getattr(exc, "headers", None))
+                self.mark_failed(name, retry_after=retry_after)
+                if yielded:
+                    raise
+                errors[name] = f"HTTP {exc.code}: {exc.reason}"
+            except (urllib.error.URLError, TimeoutError, ValueError) as exc:
                 self.mark_failed(name)
+                if yielded:
+                    raise
                 errors[name] = str(exc)
 
         raise AllProvidersFailedError(errors or {"router": "No eligible providers available"})
+
+    def chat_stream(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+    ) -> Iterator[str]:
+        """Stream response text tokens over SSE with automatic fallback before stream starts."""
+        for _, _, data_str in self.chat_stream_events(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        ):
+            chunk = json.loads(data_str)
+            delta = chunk["choices"][0].get("delta", {})
+            if delta.get("content"):
+                yield delta["content"]
 
     def health_check(self, timeout: int = 5) -> Dict[str, Dict[str, Any]]:
         """Ping each provider's /models endpoint to verify reachability."""
@@ -285,8 +435,51 @@ class FallbackRouter:
                 results[name] = {"ok": False, "error": str(exc)}
         return results
 
+    def benchmark(
+        self,
+        prompt: str = "Reply with the single word: OK.",
+        max_tokens: int = 16,
+    ) -> List[Dict[str, Any]]:
+        """Test every configured provider directly and measure latency and throughput."""
+        results: List[Dict[str, Any]] = []
+        payload_base = {
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+        }
+        for provider in self.providers:
+            payload = dict(payload_base, model=provider["model"])
+            start = time.perf_counter()
+            try:
+                raw = self._send_request(provider, payload)
+                elapsed_s = max(0.001, time.perf_counter() - start)
+                usage = raw.get("usage", {})
+                completion_tokens = usage.get("completion_tokens") or max(
+                    1, len(raw["choices"][0]["message"]["content"]) // 4
+                )
+                results.append(
+                    {
+                        "provider": provider["name"],
+                        "model": provider["model"],
+                        "ok": True,
+                        "latency_ms": round(elapsed_s * 1000, 1),
+                        "tokens_per_sec": round(completion_tokens / elapsed_s, 1),
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "provider": provider["name"],
+                        "model": provider["model"],
+                        "ok": False,
+                        "latency_ms": round((time.perf_counter() - start) * 1000, 1),
+                        "error": str(exc),
+                    }
+                )
+        return results
+
     def get_stats(self) -> Dict[str, Dict[str, Any]]:
-        """Return per-provider request counts, average latency, and cooldown status."""
+        """Return per-provider request counts, latency, spend, and cooldown status."""
         now = time.time()
         summary: Dict[str, Dict[str, Any]] = {}
         for name, stat in self._stats.items():
@@ -299,6 +492,8 @@ class FallbackRouter:
                 "failures": stat["failures"],
                 "total_tokens": stat["total_tokens"],
                 "avg_latency_ms": avg_latency,
+                "estimated_cost_usd": stat["estimated_cost_usd"],
                 "cooldown_remaining_s": remaining,
+                "cache_hits": self._cache_hits,
             }
         return summary
