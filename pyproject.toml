@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-fallback-router"
-version = "0.4.0"
+version = "0.5.0"
 description = "Zero-dependency Python LLM router, local OpenAI proxy server, and benchmark CLI with automatic rate-limit fallback."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -36,4 +36,4 @@ Repository = "https://github.com/PhoenixErebus/llm-fallback-router"
 Issues = "https://github.com/PhoenixErebus/llm-fallback-router/issues"
 
 [tool.setuptools]
-py-modules = ["router", "proxy", "cli"]
+py-modules = ["router", "proxy", "cli", "providers", "storage"]

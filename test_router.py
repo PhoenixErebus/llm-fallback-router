@@ -454,5 +454,179 @@ class TestProxyServer(unittest.TestCase):
         ctx.exception.close()
 
 
+class TestV050Upgrades(unittest.TestCase):
+    def test_provider_presets_and_custom_headers(self):
+        router = FallbackRouter(
+            providers=[
+                {"preset": "openrouter", "extra_headers": {"HTTP-Referer": "https://example.local"}},
+                {"preset": "ollama"},
+                {
+                    "name": "azure-custom",
+                    "base_url": "https://example.openai.azure.com/openai/deployments/gpt",
+                    "model": "gpt-4o",
+                    "api_key": "az-secret",
+                    "auth_header": "api-key",
+                    "auth_prefix": "",
+                    "extra_body": {"user": "router-test"},
+                },
+            ],
+            local_first=True,
+        )
+        self.assertEqual(router.providers[0]["name"], "ollama")
+        self.assertEqual(router.providers[0]["base_url"], "http://127.0.0.1:11434/v1")
+        or_prov = next(p for p in router.providers if p["name"] == "openrouter")
+        self.assertEqual(or_prov["extra_headers"]["X-Title"], "llm-fallback-router")
+        self.assertEqual(or_prov["extra_headers"]["HTTP-Referer"], "https://example.local")
+
+        az_prov = next(p for p in router.providers if p["name"] == "azure-custom")
+        endpoint, body = router._prepare_provider_payload(az_prov, {"model": "gpt-4o", "messages": []})
+        self.assertEqual(endpoint, "chat/completions")
+        self.assertEqual(body["user"], "router-test")
+        req = router._build_request(az_prov, endpoint, body)
+        self.assertEqual(req.get_header("Api-key"), "az-secret")
+        self.assertIsNone(req.get_header("Authorization"))
+
+        with self.assertRaises(ValueError):
+            FallbackRouter(providers=[{"preset": "does-not-exist"}])
+
+    def test_anthropic_chat_and_tools_adapter(self):
+        captured = {}
+
+        class _Resp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return json.dumps({
+                    "id": "msg_123",
+                    "model": "claude-sonnet-4-20250514",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {"type": "text", "text": "Checking weather."},
+                        {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+                    ],
+                    "usage": {"input_tokens": 12, "output_tokens": 8},
+                }).encode("utf-8")
+
+        def fake_urlopen(req, timeout=30):
+            captured["url"] = req.full_url
+            captured["x_api_key"] = req.get_header("X-api-key")
+            captured["version"] = req.get_header("Anthropic-version")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _Resp()
+
+        router = FallbackRouter(providers=[{"preset": "anthropic", "api_key": "ant-key"}])
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get city weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }]
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = router.chat(
+                [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Paris weather?"}],
+                tools=tools,
+                tool_choice="auto",
+            )
+        self.assertTrue(captured["url"].endswith("/messages"))
+        self.assertEqual(captured["x_api_key"], "ant-key")
+        self.assertEqual(captured["version"], "2023-06-01")
+        self.assertEqual(captured["body"]["system"], "Be brief.")
+        self.assertEqual(captured["body"]["tools"][0]["name"], "get_weather")
+        self.assertEqual(res["content"], "Checking weather.")
+        self.assertEqual(res["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertEqual(json.loads(res["tool_calls"][0]["function"]["arguments"]), {"city": "Paris"})
+        self.assertEqual(res["usage"]["total_tokens"], 20)
+
+    def test_anthropic_streaming_adapter(self):
+        sse_lines = [
+            b'data: {"type":"message_start","message":{"id":"msg_s1","model":"claude-sonnet-4-20250514"}}\n',
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}\n',
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude"}}\n',
+            b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n',
+        ]
+
+        class _StreamResp:
+            def __enter__(self):
+                return iter(sse_lines)
+            def __exit__(self, *args):
+                return False
+
+        router = FallbackRouter(providers=[{"preset": "anthropic", "api_key": "ant-key"}])
+        with patch("urllib.request.urlopen", return_value=_StreamResp()):
+            tokens = list(router.chat_stream([{"role": "user", "content": "hi"}]))
+        self.assertEqual("".join(tokens), "Hello Claude")
+
+    def test_preferred_model_routing_and_fallback(self):
+        router = FallbackRouter(
+            providers=[
+                {"name": "p1", "base_url": "https://a.example/v1", "model": "model-a"},
+                {"name": "p2", "base_url": "https://b.example/v1", "model": "model-b"},
+            ],
+            local_first=False,
+        )
+        picked = router.select_provider(preferred_model="model-b")
+        self.assertEqual(picked["name"], "p2")
+        picked_auto = router.select_provider(preferred_model="auto")
+        self.assertEqual(picked_auto["name"], "p1")
+        fallback = router.select_provider(preferred_model="model-b", exclude={"p2"})
+        self.assertEqual(fallback["name"], "p1")
+
+    def test_sqlite_persistence_survives_restart(self):
+        import os
+        import tempfile
+
+        fake_raw = {
+            "choices": [{"message": {"role": "assistant", "content": "persisted reply"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+        }
+        providers = [
+            {"name": "cloud-a", "base_url": "https://a.example/v1", "model": "m1", "cost_per_1k_tokens": 0.5}
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_file = os.path.join(tmpdir, "router.db")
+            with FallbackRouter(providers=providers, cache_ttl_seconds=300, db_path=db_file) as r1:
+                with patch.object(r1, "_send_request", return_value=fake_raw):
+                    first = r1.chat([{"role": "user", "content": "ping"}])
+                self.assertFalse(first["cached"])
+                self.assertEqual(r1.get_stats()["cloud-a"]["successes"], 1)
+
+            with FallbackRouter(providers=providers, cache_ttl_seconds=300, db_path=db_file) as r2:
+                self.assertEqual(r2.get_stats()["cloud-a"]["successes"], 1)
+                self.assertGreater(r2.total_spend_usd(), 0.0)
+                with patch.object(r2, "_send_request", side_effect=AssertionError("should hit SQLite cache")):
+                    second = r2.chat([{"role": "user", "content": "ping"}])
+                self.assertTrue(second["cached"])
+                self.assertEqual(second["content"], "persisted reply")
+                self.assertEqual(r2.total_cache_hits(), 1)
+
+    def test_concurrent_thread_safe_requests(self):
+        import concurrent.futures
+
+        fake_raw = {
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"total_tokens": 5},
+        }
+        router = FallbackRouter(
+            providers=[{"name": "p1", "base_url": "https://a.example/v1", "model": "m1"}]
+        )
+        with patch.object(router, "_send_request", return_value=fake_raw):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [
+                    pool.submit(router.chat, [{"role": "user", "content": f"msg-{i}"}], use_cache=False)
+                    for i in range(20)
+                ]
+                results = [f.result() for f in futures]
+        self.assertEqual(len(results), 20)
+        stats = router.get_stats()["p1"]
+        self.assertEqual(stats["requests"], 20)
+        self.assertEqual(stats["successes"], 20)
+        self.assertEqual(stats["total_tokens"], 100)
+
+
 if __name__ == "__main__":
     unittest.main()
