@@ -1,0 +1,248 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import time
+from typing import Any, Dict, Optional, Type
+
+from router import AllProvidersFailedError, FallbackRouter, __version__
+
+
+def _build_handler(
+    router: FallbackRouter,
+    quiet: bool = False,
+) -> Type[BaseHTTPRequestHandler]:
+    class RouterProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            if not quiet:
+                super().log_message(format, *args)
+
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+
+        def _send_json(
+            self,
+            status: int,
+            payload: Dict[str, Any],
+            extra_headers: Optional[Dict[str, str]] = None,
+        ) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json_body(self) -> Optional[Dict[str, Any]]:
+            length_str = self.headers.get("Content-Length", "0")
+            try:
+                length = int(length_str)
+            except ValueError:
+                self._send_json(400, {"error": {"message": "Invalid Content-Length"}})
+                return None
+            if length <= 0:
+                self._send_json(400, {"error": {"message": "Empty request body"}})
+                return None
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("JSON body must be an object")
+                return data
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}"}})
+                return None
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+
+            if path == "/":
+                self._send_json(
+                    200,
+                    {
+                        "service": "llm-fallback-router",
+                        "version": __version__,
+                        "signature": "Phoenix who?",
+                        "endpoints": [
+                            "GET /v1/models",
+                            "POST /v1/chat/completions",
+                            "GET /stats",
+                            "GET /health",
+                        ],
+                    },
+                )
+                return
+
+            if path == "/v1/models":
+                now = int(time.time())
+                models = [
+                    {
+                        "id": "auto",
+                        "object": "model",
+                        "created": now,
+                        "owned_by": "llm-fallback-router",
+                    }
+                ]
+                for provider in router.providers:
+                    models.append(
+                        {
+                            "id": provider["model"],
+                            "object": "model",
+                            "created": now,
+                            "owned_by": provider["name"],
+                        }
+                    )
+                self._send_json(200, {"object": "list", "data": models})
+                return
+
+            if path == "/stats":
+                self._send_json(
+                    200,
+                    {
+                        "total_spend_usd": router.total_spend_usd(),
+                        "providers": router.get_stats(),
+                    },
+                )
+                return
+
+            if path == "/health":
+                results = router.health_check()
+                overall_ok = any(item.get("ok") for item in results.values())
+                self._send_json(200 if overall_ok else 503, {"ok": overall_ok, "providers": results})
+                return
+
+            self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0].rstrip("/")
+
+            if path == "/admin/reset":
+                router.reset_cooldowns()
+                router.clear_cache()
+                self._send_json(200, {"status": "reset"})
+                return
+
+            if path != "/v1/chat/completions":
+                self._send_json(404, {"error": {"message": f"Unknown endpoint: {path}"}})
+                return
+
+            body = self._read_json_body()
+            if body is None:
+                return
+
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not messages:
+                self._send_json(400, {"error": {"message": "'messages' must be a non-empty list"}})
+                return
+
+            temperature = float(body.get("temperature", 0.7))
+            max_tokens = body.get("max_tokens")
+            stream = bool(body.get("stream", False))
+
+            if stream:
+                self._handle_stream(messages, temperature, max_tokens)
+                return
+
+            try:
+                result = router.chat(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except AllProvidersFailedError as exc:
+                self._send_json(
+                    503,
+                    {"error": {"message": str(exc), "type": "all_providers_failed"}},
+                )
+                return
+
+            extra_headers = {
+                "X-Router-Provider": result["provider"],
+                "X-Router-Model": result["model"],
+                "X-Router-Latency-Ms": str(result["latency_ms"]),
+                "X-Router-Cache": "HIT" if result.get("cached") else "MISS",
+            }
+            self._send_json(200, result["raw"], extra_headers=extra_headers)
+
+        def _handle_stream(
+            self,
+            messages: Any,
+            temperature: float,
+            max_tokens: Optional[int],
+        ) -> None:
+            stream_iter = router.chat_stream_events(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            try:
+                first_event = next(stream_iter, None)
+            except AllProvidersFailedError as exc:
+                self._send_json(
+                    503,
+                    {"error": {"message": str(exc), "type": "all_providers_failed"}},
+                )
+                return
+
+            provider_name = first_event[0] if first_event else "none"
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Router-Provider", provider_name)
+            self.end_headers()
+
+            try:
+                if first_event is not None:
+                    self.wfile.write(f"data: {first_event[2]}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    for _, _, data_str in stream_iter:
+                        self.wfile.write(f"data: {data_str}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    return RouterProxyHandler
+
+
+def create_server(
+    router: FallbackRouter,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    quiet: bool = False,
+) -> ThreadingHTTPServer:
+    """Create a multi-threaded OpenAI-compatible proxy server bound to host:port."""
+    handler_cls = _build_handler(router, quiet=quiet)
+    return ThreadingHTTPServer((host, port), handler_cls)
+
+
+def serve(
+    router: FallbackRouter,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+) -> None:
+    """Start the proxy server and block until interrupted with Ctrl+C."""
+    server = create_server(router, host=host, port=port, quiet=False)
+    print(f"llm-fallback-router v{__version__} listening on http://{host}:{port}/v1")
+    print(f"Loaded {len(router.providers)} provider(s). Press Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down proxy server...")
+    finally:
+        server.server_close()
