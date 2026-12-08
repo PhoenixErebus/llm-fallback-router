@@ -3,6 +3,8 @@
   "max_cooldown_seconds": 600,
   "local_first": true,
   "default_timeout": 30,
+  "cache_ttl_seconds": 300,
+  "max_budget_usd": 1.0,
   "providers": [
     {
       "name": "local-llm",
@@ -11,7 +13,9 @@
       "api_key_env": null,
       "is_local": true,
       "max_context": 8192,
-      "timeout": 45
+      "timeout": 45,
+      "cost_per_1k_input": 0.0,
+      "cost_per_1k_output": 0.0
     },
     {
       "name": "openrouter-free",
@@ -19,7 +23,9 @@
       "model": "meta-llama/llama-3.3-70b-instruct:free",
       "api_key_env": "OPENROUTER_API_KEY",
       "is_local": false,
-      "max_context": 128000
+      "max_context": 128000,
+      "cost_per_1k_input": 0.0,
+      "cost_per_1k_output": 0.0
     },
     {
       "name": "nvidia-nim",
@@ -27,7 +33,9 @@
       "model": "meta/llama-3.1-70b-instruct",
       "api_key_env": "NVIDIA_API_KEY",
       "is_local": false,
-      "max_context": 128000
+      "max_context": 128000,
+      "cost_per_1k_input": 0.0,
+      "cost_per_1k_output": 0.0
     },
     {
       "name": "groq-backup",
@@ -35,7 +43,10 @@
       "model": "llama-3.1-8b-instant",
       "api_key_env": "GROQ_API_KEY",
       "is_local": false,
-      "max_context": 32768
+      "max_context": 32768,
+      "cost_per_1k_input": 0.00005,
+      "cost_per_1k_output": 0.00008,
+      "max_budget_usd": 0.5
     }
   ]
 }
