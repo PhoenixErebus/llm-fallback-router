@@ -1,18 +1,21 @@
 import argparse
 import sys
+from typing import List, Optional
 
-from router import AllProvidersFailedError, FallbackRouter
+from proxy import serve
+from router import AllProvidersFailedError, FallbackRouter, __version__
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="llm-router",
-        description="Route LLM prompts across local and cloud endpoints with automatic fallback.",
+        description="Zero-dependency LLM router, local OpenAI proxy, and benchmark CLI.",
+        epilog="— Phoenix who?",
     )
     parser.add_argument(
         "prompt",
         nargs="?",
-        help="Prompt text to send to the router.",
+        help="Prompt text to send (also supports piped stdin, e.g. `cat log | llm-router 'Explain'`).",
     )
     parser.add_argument(
         "-c",
@@ -45,16 +48,171 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stream tokens live as they arrive.",
     )
     parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass in-memory response cache for this request.",
+    )
+    parser.add_argument(
         "--health",
         action="store_true",
         help="Check reachability and latency of all configured providers.",
     )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Benchmark latency and tokens/sec across every configured provider.",
+    )
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Start an interactive multi-turn terminal chat session.",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Start a drop-in local OpenAI-compatible HTTP proxy server.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Proxy bind host when using --serve (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8787,
+        help="Proxy bind port when using --serve (default: 8787).",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     return parser
 
 
-def main() -> int:
+def _print_health(router: FallbackRouter) -> None:
+    print("Checking provider health...\n")
+    results = router.health_check()
+    for name, status in results.items():
+        if status.get("ok"):
+            print(f"  [OK]   {name:<20} {status['latency_ms']:>8.1f} ms")
+        else:
+            print(f"  [FAIL] {name:<20} {status.get('error', 'unreachable')}")
+
+
+def _print_stats(router: FallbackRouter) -> None:
+    stats = router.get_stats()
+    print(f"\n{'PROVIDER':<20} {'REQ':>4} {'OK':>4} {'FAIL':>4} {'AVG MS':>9} {'TOKENS':>8} {'COOLDOWN':>9}")
+    print("-" * 66)
+    for name, s in stats.items():
+        cd = f"{s['cooldown_remaining_s']}s" if s["cooldown_remaining_s"] > 0 else "ready"
+        print(
+            f"{name:<20} {s['requests']:>4} {s['successes']:>4} {s['failures']:>4} "
+            f"{s['avg_latency_ms']:>9.1f} {s['total_tokens']:>8} {cd:>9}"
+        )
+    print(f"\nEstimated session spend: ${router.total_spend_usd():.6f}\n")
+
+
+def _run_benchmark(router: FallbackRouter) -> int:
+    print("Benchmarking all configured providers...\n")
+    results = router.benchmark()
+    print(f"{'PROVIDER':<20} {'STATUS':<8} {'LATENCY':>10} {'SPEED':>12}  MODEL")
+    print("-" * 74)
+    any_ok = False
+    for r in results:
+        if r["ok"]:
+            any_ok = True
+            print(
+                f"{r['provider']:<20} {'OK':<8} {r['latency_ms']:>8.1f}ms "
+                f"{r['tokens_per_sec']:>8.1f} t/s  {r['model']}"
+            )
+        else:
+            print(
+                f"{r['provider']:<20} {'FAIL':<8} {r['latency_ms']:>8.1f}ms "
+                f"{'--':>12}  {r['model']} ({r.get('error', 'error')})"
+            )
+    return 0 if any_ok else 2
+
+
+def _run_chat_repl(
+    router: FallbackRouter,
+    system_prompt: str,
+    temperature: float,
+    max_tokens: Optional[int],
+    stream: bool,
+) -> int:
+    messages = [{"role": "system", "content": system_prompt}]
+    print(f"llm-router v{__version__} interactive chat — type /help for commands, /exit to quit.\n")
+
+    while True:
+        try:
+            user_input = input("you> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nBye.")
+            return 0
+
+        if not user_input:
+            continue
+
+        cmd = user_input.lower()
+        if cmd in ("/exit", "/quit"):
+            print("Bye.")
+            return 0
+        if cmd == "/help":
+            print("Commands: /stats  /health  /clear  /reset  /exit\n")
+            continue
+        if cmd == "/clear":
+            messages = [{"role": "system", "content": system_prompt}]
+            print("Conversation history cleared.\n")
+            continue
+        if cmd == "/reset":
+            router.reset_cooldowns()
+            router.clear_cache()
+            print("Provider cooldowns and cache reset.\n")
+            continue
+        if cmd == "/stats":
+            _print_stats(router)
+            continue
+        if cmd == "/health":
+            _print_health(router)
+            print()
+            continue
+
+        messages.append({"role": "user", "content": user_input})
+        try:
+            if stream:
+                print("ai>  ", end="", flush=True)
+                chunks: List[str] = []
+                for token in router.chat_stream(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                ):
+                    chunks.append(token)
+                    print(token, end="", flush=True)
+                print("\n")
+                messages.append({"role": "assistant", "content": "".join(chunks)})
+            else:
+                result = router.chat(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                reply = result["content"]
+                tag = "cached" if result.get("cached") else f"{result['latency_ms']} ms"
+                print(f"ai>  {reply}")
+                print(f"     [{result['provider']} | {result['model']} | {tag}]\n")
+                messages.append({"role": "assistant", "content": reply})
+        except AllProvidersFailedError as exc:
+            messages.pop()
+            print(f"Error: {exc}\n", file=sys.stderr)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         router = FallbackRouter.from_config(args.config)
@@ -62,23 +220,39 @@ def main() -> int:
         print(f"Error: Config file not found: {args.config}", file=sys.stderr)
         return 1
 
-    if args.health:
-        print("Checking provider health...\n")
-        results = router.health_check()
-        for name, status in results.items():
-            if status.get("ok"):
-                print(f"  [OK]   {name} ({status['latency_ms']} ms)")
-            else:
-                print(f"  [FAIL] {name} — {status.get('error', 'unreachable')}")
+    if args.serve:
+        serve(router, host=args.host, port=args.port)
         return 0
 
-    if not args.prompt:
+    if args.health:
+        _print_health(router)
+        return 0
+
+    if args.benchmark:
+        return _run_benchmark(router)
+
+    if args.chat:
+        return _run_chat_repl(
+            router,
+            system_prompt=args.system,
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+            stream=args.stream,
+        )
+
+    prompt = args.prompt
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read().strip()
+        if piped:
+            prompt = f"{prompt}\n\n{piped}" if prompt else piped
+
+    if not prompt:
         parser.print_help()
         return 1
 
     messages = [
         {"role": "system", "content": args.system},
-        {"role": "user", "content": args.prompt},
+        {"role": "user", "content": prompt},
     ]
 
     try:
@@ -95,10 +269,12 @@ def main() -> int:
                 messages,
                 temperature=args.temperature,
                 max_tokens=args.max_tokens,
+                use_cache=not args.no_cache,
             )
             print(result["content"])
+            tag = "cached" if result.get("cached") else f"{result['latency_ms']} ms"
             print(
-                f"\n--- [{result['provider']} | {result['model']} | {result['latency_ms']} ms] ---",
+                f"\n--- [{result['provider']} | {result['model']} | {tag}] ---",
                 file=sys.stderr,
             )
         return 0
