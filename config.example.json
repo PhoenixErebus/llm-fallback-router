@@ -1,24 +1,41 @@
 {
   "cooldown_seconds": 60,
+  "max_cooldown_seconds": 600,
   "local_first": true,
+  "default_timeout": 30,
   "providers": [
     {
       "name": "local-llm",
       "base_url": "http://localhost:8080/v1",
       "model": "qwen-local",
-      "api_key_env": null
+      "api_key_env": null,
+      "is_local": true,
+      "max_context": 8192,
+      "timeout": 45
     },
     {
       "name": "openrouter-free",
       "base_url": "https://openrouter.ai/api/v1",
       "model": "meta-llama/llama-3.3-70b-instruct:free",
-      "api_key_env": "OPENROUTER_API_KEY"
+      "api_key_env": "OPENROUTER_API_KEY",
+      "is_local": false,
+      "max_context": 128000
+    },
+    {
+      "name": "nvidia-nim",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "model": "meta/llama-3.1-70b-instruct",
+      "api_key_env": "NVIDIA_API_KEY",
+      "is_local": false,
+      "max_context": 128000
     },
     {
       "name": "groq-backup",
       "base_url": "https://api.groq.com/openai/v1",
       "model": "llama-3.1-8b-instant",
-      "api_key_env": "GROQ_API_KEY"
+      "api_key_env": "GROQ_API_KEY",
+      "is_local": false,
+      "max_context": 32768
     }
   ]
 }
