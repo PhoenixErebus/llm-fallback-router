@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-fallback-router"
-version = "0.2.0"
-description = "Zero-dependency Python router with automatic rate-limit fallback across local and cloud LLM endpoints."
+version = "0.3.0"
+description = "Zero-dependency Python LLM router, local OpenAI proxy server, and benchmark CLI with automatic rate-limit fallback."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [
     { name = "PhoenixErebus" }
 ]
-keywords = ["llm", "router", "fallback", "openai", "local-llm"]
+keywords = ["llm", "router", "fallback", "openai", "proxy", "local-llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -34,4 +34,4 @@ Repository = "https://github.com/PhoenixErebus/llm-fallback-router"
 Issues = "https://github.com/PhoenixErebus/llm-fallback-router/issues"
 
 [tool.setuptools]
-py-modules = ["router", "cli"]
+py-modules = ["router", "proxy", "cli"]
