@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import tempfile
@@ -9,7 +10,7 @@ import urllib.request
 from unittest.mock import patch
 
 from proxy import create_server
-from router import AllProvidersFailedError, FallbackRouter
+from router import AllProvidersFailedError, FallbackRouter, __version__
 
 
 class TestFallbackRouter(unittest.TestCase):
@@ -58,8 +59,9 @@ class TestFallbackRouter(unittest.TestCase):
             429,
             "Too Many Requests",
             {"Retry-After": "120"},
-            None,
+            io.BytesIO(b"rate limited"),
         )
+        self.addCleanup(rate_limit_error.close)
         fake_response = {
             "choices": [{"message": {"content": "Hello from backup!"}}],
             "usage": {"total_tokens": 42},
@@ -100,7 +102,89 @@ class TestFallbackRouter(unittest.TestCase):
         self.assertTrue(second["cached"])
         self.assertFalse(third["cached"])
         self.assertEqual(mock_send.call_count, 2)
-        self.assertEqual(router.get_stats()["local-small"]["cache_hits"], 1)
+        stats = router.get_stats()
+        self.assertEqual(stats["local-small"]["cache_hits"], 1)
+        self.assertEqual(stats["cloud-large"]["cache_hits"], 0)
+        self.assertEqual(router.total_cache_hits(), 1)
+
+    def test_tools_and_response_format_passthrough(self):
+        router = FallbackRouter(self.providers, local_first=True, cache_ttl_seconds=60)
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ]
+        tool_call_response = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"city":"Tokyo"}'},
+                            }
+                        ],
+                    }
+                }
+            ],
+            "usage": {"total_tokens": 30},
+        }
+        messages = [
+            {"role": "user", "content": "Weather in Tokyo?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": tool_call_response["choices"][0]["message"]["tool_calls"],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp_c": 18}'},
+        ]
+
+        with patch.object(FallbackRouter, "_send_request", return_value=tool_call_response) as mock_send:
+            first = router.chat(
+                messages,
+                tools=tools,
+                tool_choice="auto",
+                max_completion_tokens=128,
+                top_p=0.9,
+                stop=["END"],
+            )
+            second = router.chat(
+                messages,
+                response_format={"type": "json_object"},
+                max_completion_tokens=128,
+            )
+
+        self.assertIsNone(first["content"])
+        self.assertEqual(first["tool_calls"][0]["function"]["name"], "get_weather")
+        self.assertFalse(second["cached"])
+        self.assertEqual(mock_send.call_count, 2)
+
+        first_payload = mock_send.call_args_list[0][0][1]
+        self.assertEqual(first_payload["tools"], tools)
+        self.assertEqual(first_payload["tool_choice"], "auto")
+        self.assertEqual(first_payload["max_completion_tokens"], 128)
+        self.assertEqual(first_payload["top_p"], 0.9)
+        self.assertEqual(first_payload["stop"], ["END"])
+
+        second_payload = mock_send.call_args_list[1][0][1]
+        self.assertEqual(second_payload["response_format"], {"type": "json_object"})
+
+    def test_chat_stream_ignores_empty_choices_chunk(self):
+        router = FallbackRouter(self.providers, local_first=True)
+        fake_events = [
+            ("local-small", "qwen-local", '{"choices":[{"delta":{"content":"Hi"}}]}'),
+            ("local-small", "qwen-local", '{"choices":[],"usage":{"total_tokens":5}}'),
+        ]
+        with patch.object(FallbackRouter, "chat_stream_events", return_value=iter(fake_events)):
+            tokens = list(router.chat_stream([{"role": "user", "content": "Hi"}]))
+        self.assertEqual(tokens, ["Hi"])
 
     def test_budget_guardrail_skips_exhausted_provider(self):
         priced_providers = [
@@ -209,7 +293,13 @@ class TestProxyServer(unittest.TestCase):
                 "base_url": "http://localhost:8080/v1",
                 "model": "qwen-local",
                 "max_context": 4096,
-            }
+            },
+            {
+                "name": "cloud-backup",
+                "base_url": "https://api.example.com/v1",
+                "model": "llama-70b",
+                "max_context": 128000,
+            },
         ]
         self.router = FallbackRouter(self.providers, cache_ttl_seconds=60)
         self.server = create_server(self.router, host="127.0.0.1", port=0, quiet=True)
@@ -228,6 +318,7 @@ class TestProxyServer(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             info = json.loads(resp.read().decode("utf-8"))
         self.assertEqual(info["service"], "llm-fallback-router")
+        self.assertEqual(info["version"], __version__)
 
         with urllib.request.urlopen(f"{self.base_url}/v1/models") as resp:
             self.assertEqual(resp.status, 200)
@@ -271,7 +362,47 @@ class TestProxyServer(unittest.TestCase):
 
         with urllib.request.urlopen(f"{self.base_url}/stats") as resp:
             stats = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(stats["total_cache_hits"], 1)
         self.assertEqual(stats["providers"]["local-small"]["cache_hits"], 1)
+        self.assertEqual(stats["providers"]["cloud-backup"]["cache_hits"], 0)
+
+    def test_proxy_forwards_tools_and_response_format(self):
+        fake_response = {
+            "id": "chatcmpl-tools",
+            "object": "chat.completion",
+            "choices": [{"message": {"role": "assistant", "content": '{"ok":true}'}}],
+            "usage": {"total_tokens": 12},
+        }
+        tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+        body = json.dumps(
+            {
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Return json"}],
+                "tools": tools,
+                "tool_choice": "auto",
+                "response_format": {"type": "json_object"},
+                "max_completion_tokens": 64,
+                "top_p": 0.95,
+                "stop": ["\n\n"],
+            }
+        ).encode("utf-8")
+
+        with patch.object(FallbackRouter, "_send_request", return_value=fake_response) as mock_send:
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+
+        sent_payload = mock_send.call_args[0][1]
+        self.assertEqual(sent_payload["tools"], tools)
+        self.assertEqual(sent_payload["tool_choice"], "auto")
+        self.assertEqual(sent_payload["response_format"], {"type": "json_object"})
+        self.assertEqual(sent_payload["max_completion_tokens"], 64)
+        self.assertEqual(sent_payload["top_p"], 0.95)
+        self.assertEqual(sent_payload["stop"], ["\n\n"])
 
     def test_proxy_streaming_sse(self):
         fake_events = [
@@ -309,6 +440,7 @@ class TestProxyServer(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(bad_req)
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
         valid_req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
@@ -319,6 +451,7 @@ class TestProxyServer(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(valid_req)
         self.assertEqual(ctx.exception.code, 503)
+        ctx.exception.close()
 
 
 if __name__ == "__main__":

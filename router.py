@@ -9,8 +9,8 @@ import urllib.request
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
-__version__ = "0.3.0"
-__author__ = "PhoenixErebus — Phoenix who?"
+__version__ = "0.4.0"
+__author__ = "PhoenixErebus - Phoenix who?"
 
 
 class AllProvidersFailedError(RuntimeError):
@@ -55,6 +55,7 @@ class FallbackRouter:
                 "total_tokens": 0,
                 "total_latency_ms": 0.0,
                 "estimated_cost_usd": 0.0,
+                "cache_hits": 0,
             }
             for p in self.providers
         }
@@ -87,8 +88,16 @@ class FallbackRouter:
         return sorted(providers, key=lambda p: not self._is_local(p))
 
     @staticmethod
-    def _estimate_tokens(messages: List[Dict[str, str]]) -> int:
-        total_chars = sum(len(m.get("content", "")) for m in messages)
+    def _estimate_tokens(messages: List[Dict[str, Any]]) -> int:
+        total_chars = 0
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, str):
+                total_chars += len(content)
+            elif content is not None:
+                total_chars += len(json.dumps(content))
+            if m.get("tool_calls"):
+                total_chars += len(json.dumps(m["tool_calls"]))
         return max(1, total_chars // 4)
 
     @staticmethod
@@ -128,16 +137,83 @@ class FallbackRouter:
         return round((total_tokens / 1000.0) * float(flat_rate), 6)
 
     @staticmethod
+    def _build_chat_payload(
+        model: str,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.7,
+        max_tokens: Optional[int] = None,
+        stream: bool = False,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        max_completion_tokens: Optional[int] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if stream:
+            payload["stream"] = True
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if stop is not None:
+            payload["stop"] = stop
+        return payload
+
+    @staticmethod
     def _cache_key(
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float,
         max_tokens: Optional[int],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        max_completion_tokens: Optional[int] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Any] = None,
     ) -> str:
-        payload = json.dumps(
-            {"messages": messages, "temperature": temperature, "max_tokens": max_tokens},
-            sort_keys=True,
-        ).encode("utf-8")
+        key_obj: Dict[str, Any] = {
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if max_completion_tokens is not None:
+            key_obj["max_completion_tokens"] = max_completion_tokens
+        if tools is not None:
+            key_obj["tools"] = tools
+        if tool_choice is not None:
+            key_obj["tool_choice"] = tool_choice
+        if response_format is not None:
+            key_obj["response_format"] = response_format
+        if top_p is not None:
+            key_obj["top_p"] = top_p
+        if stop is not None:
+            key_obj["stop"] = stop
+        payload = json.dumps(key_obj, sort_keys=True).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
+        try:
+            raw_err = exc.read().decode("utf-8", errors="replace").strip()
+            if raw_err:
+                return f" - {raw_err[:250]}"
+        except Exception:
+            pass
+        return ""
 
     def _resolve_api_key(self, provider: Dict[str, Any]) -> Optional[str]:
         if provider.get("api_key"):
@@ -150,6 +226,10 @@ class FallbackRouter:
     def total_spend_usd(self) -> float:
         """Return total estimated USD spend across all providers."""
         return round(sum(s["estimated_cost_usd"] for s in self._stats.values()), 6)
+
+    def total_cache_hits(self) -> int:
+        """Return total cache hits across all providers."""
+        return self._cache_hits
 
     def _within_budget(self, provider: Dict[str, Any]) -> bool:
         if self.max_budget_usd is not None and self.total_spend_usd() >= self.max_budget_usd:
@@ -260,19 +340,38 @@ class FallbackRouter:
 
     def chat(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
         use_cache: bool = True,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        max_completion_tokens: Optional[int] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Send a chat completion request with caching and automatic provider fallback."""
         cache_key = None
         if use_cache and self.cache_ttl_seconds > 0:
-            cache_key = self._cache_key(messages, temperature, max_tokens)
+            cache_key = self._cache_key(
+                messages,
+                temperature,
+                max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                max_completion_tokens=max_completion_tokens,
+                top_p=top_p,
+                stop=stop,
+            )
             cached_entry = self._cache.get(cache_key)
             if cached_entry and time.time() < cached_entry[0]:
                 self._cache_hits += 1
                 hit = dict(cached_entry[1])
+                cached_provider = hit.get("provider")
+                if cached_provider in self._stats:
+                    self._stats[cached_provider]["cache_hits"] += 1
                 hit["cached"] = True
                 hit["latency_ms"] = 0.0
                 return hit
@@ -293,19 +392,26 @@ class FallbackRouter:
             attempted.add(name)
             self._stats[name]["requests"] += 1
 
-            payload: Dict[str, Any] = {
-                "model": provider["model"],
-                "messages": messages,
-                "temperature": temperature,
-            }
-            if max_tokens is not None:
-                payload["max_tokens"] = max_tokens
+            payload = self._build_chat_payload(
+                model=provider["model"],
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                max_completion_tokens=max_completion_tokens,
+                top_p=top_p,
+                stop=stop,
+            )
 
             start = time.perf_counter()
             try:
                 raw = self._send_request(provider, payload)
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
-                content = raw["choices"][0]["message"]["content"]
+                message = raw["choices"][0]["message"]
+                content = message.get("content")
+                tool_calls = message.get("tool_calls")
                 usage = raw.get("usage", {})
                 total_tokens = usage.get("total_tokens", 0)
                 cost_usd = self._calculate_cost(provider, usage)
@@ -315,10 +421,11 @@ class FallbackRouter:
                     tokens=total_tokens,
                     cost_usd=cost_usd,
                 )
-                result = {
+                result: Dict[str, Any] = {
                     "provider": name,
                     "model": provider["model"],
                     "content": content,
+                    "tool_calls": tool_calls,
                     "usage": usage,
                     "latency_ms": latency_ms,
                     "estimated_cost_usd": cost_usd,
@@ -330,9 +437,10 @@ class FallbackRouter:
                 return result
             except urllib.error.HTTPError as exc:
                 retry_after = self._parse_retry_after(getattr(exc, "headers", None))
+                detail = self._read_http_error_detail(exc)
                 self.mark_failed(name, retry_after=retry_after)
                 suffix = f" (Retry-After: {retry_after:.0f}s)" if retry_after else ""
-                errors[name] = f"HTTP {exc.code}: {exc.reason}{suffix}"
+                errors[name] = f"HTTP {exc.code}: {exc.reason}{suffix}{detail}"
             except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
                 self.mark_failed(name)
                 errors[name] = str(exc)
@@ -341,9 +449,15 @@ class FallbackRouter:
 
     def chat_stream_events(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        max_completion_tokens: Optional[int] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Any] = None,
     ) -> Iterator[Tuple[str, str, str]]:
         """Yield (provider_name, model_name, raw_sse_json) tuples with pre-stream fallback."""
         estimated_tokens = self._estimate_tokens(messages)
@@ -362,14 +476,19 @@ class FallbackRouter:
             attempted.add(name)
             self._stats[name]["requests"] += 1
 
-            payload: Dict[str, Any] = {
-                "model": provider["model"],
-                "messages": messages,
-                "temperature": temperature,
-                "stream": True,
-            }
-            if max_tokens is not None:
-                payload["max_tokens"] = max_tokens
+            payload = self._build_chat_payload(
+                model=provider["model"],
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=True,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                max_completion_tokens=max_completion_tokens,
+                top_p=top_p,
+                stop=stop,
+            )
 
             start = time.perf_counter()
             yielded = False
@@ -391,10 +510,11 @@ class FallbackRouter:
                 return
             except urllib.error.HTTPError as exc:
                 retry_after = self._parse_retry_after(getattr(exc, "headers", None))
+                detail = self._read_http_error_detail(exc)
                 self.mark_failed(name, retry_after=retry_after)
                 if yielded:
                     raise
-                errors[name] = f"HTTP {exc.code}: {exc.reason}"
+                errors[name] = f"HTTP {exc.code}: {exc.reason}{detail}"
             except (urllib.error.URLError, TimeoutError, ValueError) as exc:
                 self.mark_failed(name)
                 if yielded:
@@ -405,18 +525,33 @@ class FallbackRouter:
 
     def chat_stream(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+        max_completion_tokens: Optional[int] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Any] = None,
     ) -> Iterator[str]:
         """Stream response text tokens over SSE with automatic fallback before stream starts."""
         for _, _, data_str in self.chat_stream_events(
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+            response_format=response_format,
+            max_completion_tokens=max_completion_tokens,
+            top_p=top_p,
+            stop=stop,
         ):
             chunk = json.loads(data_str)
-            delta = chunk["choices"][0].get("delta", {})
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta", {})
             if delta.get("content"):
                 yield delta["content"]
 
@@ -454,8 +589,9 @@ class FallbackRouter:
                 raw = self._send_request(provider, payload)
                 elapsed_s = max(0.001, time.perf_counter() - start)
                 usage = raw.get("usage", {})
+                content_text = raw["choices"][0]["message"].get("content") or ""
                 completion_tokens = usage.get("completion_tokens") or max(
-                    1, len(raw["choices"][0]["message"]["content"]) // 4
+                    1, len(content_text) // 4
                 )
                 results.append(
                     {
@@ -479,7 +615,7 @@ class FallbackRouter:
         return results
 
     def get_stats(self) -> Dict[str, Dict[str, Any]]:
-        """Return per-provider request counts, latency, spend, and cooldown status."""
+        """Return per-provider request counts, latency, spend, cache hits, and cooldown status."""
         now = time.time()
         summary: Dict[str, Dict[str, Any]] = {}
         for name, stat in self._stats.items():
@@ -494,6 +630,6 @@ class FallbackRouter:
                 "avg_latency_ms": avg_latency,
                 "estimated_cost_usd": stat["estimated_cost_usd"],
                 "cooldown_remaining_s": remaining,
-                "cache_hits": self._cache_hits,
+                "cache_hits": stat["cache_hits"],
             }
         return summary

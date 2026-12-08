@@ -1,7 +1,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import time
-from typing import Any, Dict, Optional, Type
+from typing import Any, Dict, List, Optional, Type
 
 from router import AllProvidersFailedError, FallbackRouter, __version__
 
@@ -112,6 +112,7 @@ def _build_handler(
                     200,
                     {
                         "total_spend_usd": router.total_spend_usd(),
+                        "total_cache_hits": router.total_cache_hits(),
                         "providers": router.get_stats(),
                     },
                 )
@@ -147,12 +148,29 @@ def _build_handler(
                 self._send_json(400, {"error": {"message": "'messages' must be a non-empty list"}})
                 return
 
-            temperature = float(body.get("temperature", 0.7))
+            raw_temp = body.get("temperature", 0.7)
+            temperature = float(raw_temp) if raw_temp is not None else 0.7
             max_tokens = body.get("max_tokens")
+            max_completion_tokens = body.get("max_completion_tokens")
+            tools = body.get("tools")
+            tool_choice = body.get("tool_choice")
+            response_format = body.get("response_format")
+            top_p = body.get("top_p")
+            stop = body.get("stop")
             stream = bool(body.get("stream", False))
 
             if stream:
-                self._handle_stream(messages, temperature, max_tokens)
+                self._handle_stream(
+                    messages,
+                    temperature,
+                    max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                    max_completion_tokens=max_completion_tokens,
+                    top_p=top_p,
+                    stop=stop,
+                )
                 return
 
             try:
@@ -160,6 +178,12 @@ def _build_handler(
                     messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    response_format=response_format,
+                    max_completion_tokens=max_completion_tokens,
+                    top_p=top_p,
+                    stop=stop,
                 )
             except AllProvidersFailedError as exc:
                 self._send_json(
@@ -181,11 +205,23 @@ def _build_handler(
             messages: Any,
             temperature: float,
             max_tokens: Optional[int],
+            tools: Optional[List[Dict[str, Any]]] = None,
+            tool_choice: Optional[Any] = None,
+            response_format: Optional[Dict[str, Any]] = None,
+            max_completion_tokens: Optional[int] = None,
+            top_p: Optional[float] = None,
+            stop: Optional[Any] = None,
         ) -> None:
             stream_iter = router.chat_stream_events(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                tools=tools,
+                tool_choice=tool_choice,
+                response_format=response_format,
+                max_completion_tokens=max_completion_tokens,
+                top_p=top_p,
+                stop=stop,
             )
             try:
                 first_event = next(stream_iter, None)

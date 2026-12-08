@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-fallback-router"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dependency Python LLM router, local OpenAI proxy server, and benchmark CLI with automatic rate-limit fallback."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -21,6 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 dependencies = []
