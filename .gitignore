@@ -7,3 +7,6 @@ venv/
 # Local test configs
 *.local.json
 *.egg-info/
+*.db
+*.db-wal
+*.db-shm

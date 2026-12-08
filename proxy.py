@@ -148,6 +148,8 @@ def _build_handler(
                 self._send_json(400, {"error": {"message": "'messages' must be a non-empty list"}})
                 return
 
+            raw_model = body.get("model")
+            preferred_model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else None
             raw_temp = body.get("temperature", 0.7)
             temperature = float(raw_temp) if raw_temp is not None else 0.7
             max_tokens = body.get("max_tokens")
@@ -170,6 +172,7 @@ def _build_handler(
                     max_completion_tokens=max_completion_tokens,
                     top_p=top_p,
                     stop=stop,
+                    preferred_model=preferred_model,
                 )
                 return
 
@@ -184,6 +187,7 @@ def _build_handler(
                     max_completion_tokens=max_completion_tokens,
                     top_p=top_p,
                     stop=stop,
+                    preferred_model=preferred_model,
                 )
             except AllProvidersFailedError as exc:
                 self._send_json(
@@ -211,6 +215,7 @@ def _build_handler(
             max_completion_tokens: Optional[int] = None,
             top_p: Optional[float] = None,
             stop: Optional[Any] = None,
+            preferred_model: Optional[str] = None,
         ) -> None:
             stream_iter = router.chat_stream_events(
                 messages,
@@ -222,6 +227,7 @@ def _build_handler(
                 max_completion_tokens=max_completion_tokens,
                 top_p=top_p,
                 stop=stop,
+                preferred_model=preferred_model,
             )
             try:
                 first_event = next(stream_iter, None)
