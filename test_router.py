@@ -1,11 +1,14 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 from unittest.mock import patch
 
+from proxy import create_server
 from router import AllProvidersFailedError, FallbackRouter
 
 
@@ -17,12 +20,16 @@ class TestFallbackRouter(unittest.TestCase):
                 "base_url": "https://api.example.com/v1",
                 "model": "llama-70b",
                 "max_context": 128000,
+                "cost_per_1k_input": 0.0,
+                "cost_per_1k_output": 0.0,
             },
             {
                 "name": "local-small",
                 "base_url": "http://localhost:8080/v1",
                 "model": "qwen-local",
                 "max_context": 4096,
+                "cost_per_1k_input": 0.0,
+                "cost_per_1k_output": 0.0,
             },
         ]
 
@@ -44,20 +51,13 @@ class TestFallbackRouter(unittest.TestCase):
         self.assertTrue(router.is_available("local-small"))
         self.assertEqual(router.mark_failed("local-small"), 10)
 
-    def test_provider_recovers_after_cooldown(self):
-        router = FallbackRouter(self.providers, cooldown_seconds=1)
-        router.mark_failed("local-small")
-        self.assertFalse(router.is_available("local-small"))
-        time.sleep(1.1)
-        self.assertTrue(router.is_available("local-small"))
-
-    def test_chat_falls_back_on_http_429(self):
-        router = FallbackRouter(self.providers, local_first=True)
+    def test_respects_retry_after_header_on_429(self):
+        router = FallbackRouter(self.providers, local_first=True, cooldown_seconds=10)
         rate_limit_error = urllib.error.HTTPError(
             "http://localhost:8080/v1/chat/completions",
             429,
             "Too Many Requests",
-            {},
+            {"Retry-After": "120"},
             None,
         )
         fake_response = {
@@ -74,7 +74,66 @@ class TestFallbackRouter(unittest.TestCase):
 
         self.assertEqual(result["provider"], "cloud-large")
         self.assertEqual(result["content"], "Hello from backup!")
+        self.assertGreater(router.get_stats()["local-small"]["cooldown_remaining_s"], 100)
+
+    def test_provider_recovers_after_cooldown(self):
+        router = FallbackRouter(self.providers, cooldown_seconds=1)
+        router.mark_failed("local-small")
         self.assertFalse(router.is_available("local-small"))
+        time.sleep(1.1)
+        self.assertTrue(router.is_available("local-small"))
+
+    def test_response_caching_and_bypass(self):
+        router = FallbackRouter(self.providers, local_first=True, cache_ttl_seconds=60)
+        fake_response = {
+            "choices": [{"message": {"content": "Cached reply"}}],
+            "usage": {"total_tokens": 25},
+        }
+        messages = [{"role": "user", "content": "What is 2+2?"}]
+
+        with patch.object(FallbackRouter, "_send_request", return_value=fake_response) as mock_send:
+            first = router.chat(messages)
+            second = router.chat(messages)
+            third = router.chat(messages, use_cache=False)
+
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertFalse(third["cached"])
+        self.assertEqual(mock_send.call_count, 2)
+        self.assertEqual(router.get_stats()["local-small"]["cache_hits"], 1)
+
+    def test_budget_guardrail_skips_exhausted_provider(self):
+        priced_providers = [
+            {
+                "name": "paid-primary",
+                "base_url": "https://api.paid.example/v1",
+                "model": "gpt-big",
+                "cost_per_1k_input": 1.0,
+                "cost_per_1k_output": 1.0,
+                "max_budget_usd": 0.5,
+            },
+            {
+                "name": "free-backup",
+                "base_url": "https://api.free.example/v1",
+                "model": "llama-free",
+                "cost_per_1k_input": 0.0,
+                "cost_per_1k_output": 0.0,
+            },
+        ]
+        router = FallbackRouter(priced_providers, local_first=False)
+        fake_response = {
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {"prompt_tokens": 500, "completion_tokens": 500, "total_tokens": 1000},
+        }
+
+        with patch.object(FallbackRouter, "_send_request", return_value=fake_response):
+            first = router.chat([{"role": "user", "content": "First"}])
+            second = router.chat([{"role": "user", "content": "Second"}])
+
+        self.assertEqual(first["provider"], "paid-primary")
+        self.assertEqual(first["estimated_cost_usd"], 1.0)
+        self.assertEqual(second["provider"], "free-backup")
+        self.assertEqual(router.total_spend_usd(), 1.0)
 
     def test_raises_when_all_providers_fail(self):
         router = FallbackRouter(self.providers)
@@ -103,10 +162,30 @@ class TestFallbackRouter(unittest.TestCase):
         self.assertEqual(stats["failures"], 0)
         self.assertEqual(stats["total_tokens"], 120)
 
+    def test_benchmark_measures_all_providers(self):
+        router = FallbackRouter(self.providers, local_first=True)
+        fake_response = {
+            "choices": [{"message": {"content": "OK"}}],
+            "usage": {"completion_tokens": 10},
+        }
+        with patch.object(
+            FallbackRouter,
+            "_send_request",
+            side_effect=[fake_response, TimeoutError("unreachable")],
+        ):
+            results = router.benchmark()
+
+        self.assertEqual(len(results), 2)
+        self.assertTrue(results[0]["ok"])
+        self.assertGreater(results[0]["tokens_per_sec"], 0)
+        self.assertFalse(results[1]["ok"])
+
     def test_loads_from_json_config(self):
         cfg = {
             "cooldown_seconds": 45,
             "local_first": False,
+            "cache_ttl_seconds": 120,
+            "max_budget_usd": 2.5,
             "providers": self.providers,
         }
         fd, path = tempfile.mkstemp(suffix=".json")
@@ -115,9 +194,131 @@ class TestFallbackRouter(unittest.TestCase):
                 json.dump(cfg, f)
             router = FallbackRouter.from_config(path)
             self.assertEqual(router.cooldown_seconds, 45)
+            self.assertEqual(router.cache_ttl_seconds, 120)
+            self.assertEqual(router.max_budget_usd, 2.5)
             self.assertEqual(router.select_provider()["name"], "cloud-large")
         finally:
             os.unlink(path)
+
+
+class TestProxyServer(unittest.TestCase):
+    def setUp(self):
+        self.providers = [
+            {
+                "name": "local-small",
+                "base_url": "http://localhost:8080/v1",
+                "model": "qwen-local",
+                "max_context": 4096,
+            }
+        ]
+        self.router = FallbackRouter(self.providers, cache_ttl_seconds=60)
+        self.server = create_server(self.router, host="127.0.0.1", port=0, quiet=True)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_proxy_root_and_models_endpoints(self):
+        with urllib.request.urlopen(f"{self.base_url}/") as resp:
+            self.assertEqual(resp.status, 200)
+            info = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(info["service"], "llm-fallback-router")
+
+        with urllib.request.urlopen(f"{self.base_url}/v1/models") as resp:
+            self.assertEqual(resp.status, 200)
+            models = json.loads(resp.read().decode("utf-8"))
+        model_ids = [m["id"] for m in models["data"]]
+        self.assertIn("auto", model_ids)
+        self.assertIn("qwen-local", model_ids)
+
+    def test_proxy_chat_completions_and_cache_headers(self):
+        fake_response = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "choices": [{"message": {"role": "assistant", "content": "Proxy works!"}}],
+            "usage": {"total_tokens": 18},
+        }
+        body = json.dumps(
+            {"model": "auto", "messages": [{"role": "user", "content": "Ping"}]}
+        ).encode("utf-8")
+
+        with patch.object(FallbackRouter, "_send_request", return_value=fake_response):
+            req1 = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req1) as resp1:
+                self.assertEqual(resp1.status, 200)
+                self.assertEqual(resp1.headers.get("X-Router-Provider"), "local-small")
+                self.assertEqual(resp1.headers.get("X-Router-Cache"), "MISS")
+                data1 = json.loads(resp1.read().decode("utf-8"))
+                self.assertEqual(data1["choices"][0]["message"]["content"], "Proxy works!")
+
+            req2 = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req2) as resp2:
+                self.assertEqual(resp2.status, 200)
+                self.assertEqual(resp2.headers.get("X-Router-Cache"), "HIT")
+
+        with urllib.request.urlopen(f"{self.base_url}/stats") as resp:
+            stats = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(stats["providers"]["local-small"]["cache_hits"], 1)
+
+    def test_proxy_streaming_sse(self):
+        fake_events = [
+            ("local-small", "qwen-local", '{"choices":[{"delta":{"content":"Hello "}}]}'),
+            ("local-small", "qwen-local", '{"choices":[{"delta":{"content":"world"}}]}'),
+        ]
+        body = json.dumps(
+            {
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Stream test"}],
+                "stream": True,
+            }
+        ).encode("utf-8")
+
+        with patch.object(FallbackRouter, "chat_stream_events", return_value=iter(fake_events)):
+            req = urllib.request.Request(
+                f"{self.base_url}/v1/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                raw_sse = resp.read().decode("utf-8")
+
+        self.assertIn("Hello ", raw_sse)
+        self.assertIn("data: [DONE]", raw_sse)
+
+    def test_proxy_validation_and_503_on_failure(self):
+        bad_req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps({"messages": []}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(bad_req)
+        self.assertEqual(ctx.exception.code, 400)
+
+        valid_req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "Fail"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with patch.object(FallbackRouter, "_send_request", side_effect=TimeoutError("down")):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(valid_req)
+        self.assertEqual(ctx.exception.code, 503)
 
 
 if __name__ == "__main__":
