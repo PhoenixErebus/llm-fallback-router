@@ -19,7 +19,7 @@ from providers import (
 from storage import SQLiteStore
 
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 __author__ = "PhoenixErebus - Phoenix who?"
 
 VALID_STRATEGIES = ("priority", "round_robin", "lowest_latency", "lowest_cost")

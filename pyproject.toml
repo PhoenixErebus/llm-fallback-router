@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-fallback-router"
-version = "1.0.2"
+version = "1.0.3"
 description = "Zero-dependency Python LLM router, local OpenAI proxy with live dashboard, 16 provider presets, Anthropic adapter, and SQLite persistence."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -54,6 +54,12 @@ IDE / Agent / App / CLI
 ## Installation
 
 ```bash
+pip install llm-fallback-router
+```
+
+Or install from source:
+
+```bash
 git clone https://github.com/PhoenixErebus/llm-fallback-router.git
 cd llm-fallback-router
 pip install .
