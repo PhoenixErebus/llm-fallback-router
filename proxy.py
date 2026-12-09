@@ -21,7 +21,10 @@ def _build_handler(
                 super().log_message(format, *args)
 
         def _send_cors_headers(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            origin = self.headers.get("Origin", "")
+            if origin.startswith(("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost")):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
 
@@ -76,6 +79,9 @@ def _build_handler(
                 return None
             if length <= 0:
                 self._send_json(400, {"error": {"message": "Empty request body"}})
+                return None
+            if length > 10 * 1024 * 1024:
+                self._send_json(413, {"error": {"message": "Request body exceeds 10 MB limit"}})
                 return None
             raw = self.rfile.read(length)
             try:
@@ -209,7 +215,11 @@ def _build_handler(
             raw_model = body.get("model")
             preferred_model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else None
             raw_temp = body.get("temperature", 0.7)
-            temperature = float(raw_temp) if raw_temp is not None else 0.7
+            try:
+                temperature = float(raw_temp) if raw_temp is not None else 0.7
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": {"message": "'temperature' must be a number"}})
+                return
             max_tokens = body.get("max_tokens")
             max_completion_tokens = body.get("max_completion_tokens")
             tools = body.get("tools")
