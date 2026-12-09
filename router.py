@@ -19,7 +19,7 @@ from providers import (
 from storage import SQLiteStore
 
 
-__version__ = "1.0.0"
+__version__ = "1.0.2"
 __author__ = "PhoenixErebus - Phoenix who?"
 
 VALID_STRATEGIES = ("priority", "round_robin", "lowest_latency", "lowest_cost")
@@ -773,6 +773,7 @@ class FallbackRouter:
 
             start = time.perf_counter()
             yielded = False
+            streamed_chars = 0
             try:
                 endpoint, req_payload = self._prepare_provider_payload(provider, payload)
                 req = self._build_request(provider, endpoint, req_payload)
@@ -780,6 +781,13 @@ class FallbackRouter:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     if provider.get("api_format") == "anthropic":
                         for data_str in anthropic_stream_to_openai_chunks(resp, provider["model"]):
+                            try:
+                                _chunk = json.loads(data_str)
+                                _choices = _chunk.get("choices") or []
+                                if _choices:
+                                    streamed_chars += len((_choices[0].get("delta") or {}).get("content") or "")
+                            except Exception:
+                                streamed_chars += len(data_str)
                             yielded = True
                             yield name, provider["model"], data_str
                     else:
@@ -790,6 +798,13 @@ class FallbackRouter:
                             data_str = line[6:]
                             if data_str == "[DONE]":
                                 break
+                            try:
+                                _chunk = json.loads(data_str)
+                                _choices = _chunk.get("choices") or []
+                                if _choices:
+                                    streamed_chars += len((_choices[0].get("delta") or {}).get("content") or "")
+                            except Exception:
+                                streamed_chars += len(data_str)
                             yielded = True
                             yield name, provider["model"], data_str
                     latency_ms = round((time.perf_counter() - start) * 1000, 2)

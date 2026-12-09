@@ -736,3 +736,4 @@ class TestV101Patches(unittest.TestCase):
             events = list(router.chat_stream_events([{"role": "user", "content": "hi"}]))
 
         self.assertTrue(len(events) >= 1)
+        self.assertGreater(router._stats["p1"]["total_tokens"], 0)
