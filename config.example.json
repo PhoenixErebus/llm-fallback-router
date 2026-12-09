@@ -1,4 +1,5 @@
 {
+  "strategy": "priority",
   "cooldown_seconds": 60,
   "max_cooldown_seconds": 600,
   "local_first": true,
@@ -7,45 +8,40 @@
   "max_budget_usd": 1.0,
   "providers": [
     {
-      "name": "local-llm",
-      "base_url": "http://localhost:8080/v1",
-      "model": "qwen-local",
-      "api_key_env": null,
-      "is_local": true,
+      "name": "local-ollama",
+      "preset": "ollama",
+      "model": "llama3.2",
       "max_context": 8192,
-      "timeout": 45,
-      "cost_per_1k_input": 0.0,
-      "cost_per_1k_output": 0.0
+      "timeout": 45
     },
     {
       "name": "openrouter-free",
-      "base_url": "https://openrouter.ai/api/v1",
+      "preset": "openrouter",
       "model": "meta-llama/llama-3.3-70b-instruct:free",
-      "api_key_env": "OPENROUTER_API_KEY",
-      "is_local": false,
-      "max_context": 128000,
-      "cost_per_1k_input": 0.0,
-      "cost_per_1k_output": 0.0
+      "max_context": 128000
     },
     {
       "name": "nvidia-nim",
-      "base_url": "https://integrate.api.nvidia.com/v1",
+      "preset": "nvidia",
       "model": "meta/llama-3.1-70b-instruct",
-      "api_key_env": "NVIDIA_API_KEY",
-      "is_local": false,
-      "max_context": 128000,
-      "cost_per_1k_input": 0.0,
-      "cost_per_1k_output": 0.0
+      "max_context": 128000
     },
     {
-      "name": "groq-backup",
-      "base_url": "https://api.groq.com/openai/v1",
+      "name": "groq-fast",
+      "preset": "groq",
       "model": "openai/gpt-oss-20b",
-      "api_key_env": "GROQ_API_KEY",
-      "is_local": false,
       "max_context": 131072,
       "cost_per_1k_input": 0.00017,
       "cost_per_1k_output": 0.00036,
+      "max_budget_usd": 0.5
+    },
+    {
+      "name": "claude-fallback",
+      "preset": "anthropic",
+      "model": "claude-sonnet-4-20250514",
+      "max_context": 200000,
+      "cost_per_1k_input": 0.003,
+      "cost_per_1k_output": 0.015,
       "max_budget_usd": 0.5
     }
   ]

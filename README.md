@@ -2,135 +2,134 @@
 
 [![Tests](https://github.com/PhoenixErebus/llm-fallback-router/actions/workflows/tests.yml/badge.svg)](https://github.com/PhoenixErebus/llm-fallback-router/actions/workflows/tests.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-indigo.svg)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)
 
-A lightweight, **zero-dependency** Python LLM router, drop-in local OpenAI-compatible proxy server, and terminal CLI. Automatically fails over across local inference servers and cloud providers (OpenRouter, NVIDIA NIM, Groq, etc.) whenever rate limits (`429`), timeouts, budget limits, or `5xx` errors hit.
+A **zero-dependency** Python LLM router, drop-in local OpenAI-compatible proxy server, live web telemetry dashboard, and terminal CLI. Automatically routes and fails over across local inference servers and 16+ cloud providers (OpenAI, Anthropic Claude, Groq, OpenRouter, NVIDIA NIM, Gemini, DeepSeek, Cerebras, Ollama, LM Studio, and any custom OpenAI endpoint) when rate limits (`429`), timeouts, budget caps, or `5xx` errors hit.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[IDE / App / CLI] --> B[llm-fallback-router]
-    B --> C{Cache Hit?}
+    A[IDE / Agent / App / CLI] --> B[llm-fallback-router Proxy]
+    B --> G[Live Dashboard /dashboard]
+    B --> C{Cache Hit? Memory / SQLite}
     C -- Yes --> R[Instant Response]
-    C -- No --> D[Local LLM]
+    C -- No --> S[Strategy Engine<br/>priority / round_robin / lowest_latency / lowest_cost]
+    S --> D[Local & Cloud Providers<br/>OpenAI + Anthropic Adapter]
     D -- OK --> R
     D -- 429 / 5xx / Timeout --> E[Retry-After & Backoff]
-    E --> F[Cloud Fallbacks<br/>OpenRouter / NIM / Groq]
-    F -- Fits Context & Budget --> R
+    E --> S
 ```
 
 ## Key Features
-- **Zero External Dependencies:** Built strictly on Python's standard library (`urllib`, `http.server`, `json`, `argparse`).
-- **Drop-In Local OpenAI Proxy (`--serve`):** Point any OpenAI-compatible SDK, chat GUI, or IDE extension (Cline, Continue, Cherry Studio) to `http://127.0.0.1:8787/v1` for instant failover without rewriting code.
-- **Smart `Retry-After` & Exponential Backoff:** Honors exact HTTP `429` `Retry-After` headers (seconds or HTTP-date) and falls back to exponential cooldowns when headers aren't provided.
-- **In-Memory TTL Response Cache:** Caches identical requests to preserve free-tier quotas and eliminate redundant latency (`X-Router-Cache: HIT/MISS`).
-- **Cost Tracking & Budget Guardrails:** Tracks estimated spend per provider and automatically skips paid models once `max_budget_usd` is reached.
-- **Local-First & Context-Aware Routing:** Prioritizes `localhost` models and skips small-context providers when prompts exceed `max_context`.
-- **Interactive Chat, Piping & Live Benchmarks:** Includes a multi-turn terminal REPL (`--chat`), stdin piping (`git diff | llm-router ...`), and a side-by-side latency/tokens-per-sec benchmark tool (`--benchmark`).
+- **Zero External Dependencies:** Pure Python standard library (`urllib`, `http.server`, `sqlite3`, `threading`, `json`, `argparse`).
+- **16 Built-In Provider Presets & Universal Custom Auth:** Configure `openai`, `anthropic`, `groq`, `openrouter`, `nvidia`, `cerebras`, `gemini`, `deepseek`, `mistral`, `together`, `fireworks`, `xai`, `ollama`, `lmstudio`, `vllm`, or `llamacpp` in two lines—or plug in any custom endpoint with `extra_headers`, `extra_body`, and `auth_header`.
+- **Native Anthropic `/v1/messages` Adapter:** Translates OpenAI chat, function/tool calling, and SSE streams to Anthropic's native schema automatically.
+- **4 Routing Strategies & Smart Model Selection:** Choose `priority`, `round_robin`, `lowest_latency`, or `lowest_cost`. Send `"model": "auto"` for automatic routing or target a specific model/provider name with automatic fallback.
+- **Built-In Live Web Dashboard (`/dashboard`):** Zero-dependency dark-mode UI displaying real-time spend, cache hits, per-provider cooldowns/latency, recent request logs, hot config reload, and one-click reset.
+- **Optional SQLite Persistence (`--db`):** Keep spend tracking, provider stats, and TTL response cache across restarts using built-in `sqlite3`.
+- **Production Proxy Controls:** Multi-threaded `ThreadingHTTPServer` protected by `threading.RLock()`, full `tools` / `response_format` passthrough, optional Bearer / `X-API-Key` proxy authentication (`--api-key`), and hot config reload (`POST /admin/reload`).
+- **Zero-Friction Onboarding (`--init`):** Auto-detects running local servers and active API keys in your environment to generate a ready config file.
 
 ## Installation
 
 ```bash
-git clone [https://github.com/PhoenixErebus/llm-fallback-router.git](https://github.com/PhoenixErebus/llm-fallback-router.git)
+git clone https://github.com/PhoenixErebus/llm-fallback-router.git
 cd llm-fallback-router
 pip install .
 ```
 
-## 1. Local OpenAI Proxy Server
-
-Start the multi-threaded proxy server:
+## Quick Start
 
 ```bash
-llm-router --serve -c config.example.json --port 8787
+# 1. Auto-detect local servers & active API keys into router.local.json
+llm-router --init
+
+# 2. Start the local OpenAI proxy + live dashboard with persistent SQLite stats
+llm-router --serve -c router.local.json --db router.db --port 8787
 ```
 
-Point any OpenAI-compatible client to `http://127.0.0.1:8787/v1` (use `auto` as the model name and any dummy API key):
+Open **`http://127.0.0.1:8787/dashboard`** in your browser to monitor live requests, latency, and spend.
 
+## Connect Your Apps & SDKs
+
+### OpenAI Python SDK
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="[http://127.0.0.1:8787/v1](http://127.0.0.1:8787/v1)", api_key="local-router")
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="local-router")
 resp = client.chat.completions.create(
-    model="auto",
+    model="auto",  # or pass a specific configured model/provider name
     messages=[{"role": "user", "content": "Explain exponential backoff in one sentence."}],
 )
 print(resp.choices[0].message.content)
 ```
 
-### Proxy Endpoints
+### Coding Agents & Desktop Clients (Cline, Continue, Cherry Studio)
+- **API Provider:** OpenAI Compatible
+- **Base URL:** `http://127.0.0.1:8787/v1`
+- **API Key:** `local-router` *(or the token you passed to `--api-key` / `LLM_ROUTER_API_KEY`)*
+- **Model ID:** `auto` *(or select any model listed at `/v1/models`)*
+
+## Proxy Endpoints
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (JSON + live SSE streaming) |
+| `GET` | `/dashboard` | Built-in live telemetry dashboard (HTML/JS, zero external assets) |
+| `POST` | `/v1/chat/completions` | OpenAI-compatible chat completions (JSON, SSE streaming, tools, JSON mode) |
 | `GET` | `/v1/models` | Lists `auto` plus all configured backend models |
-| `GET` | `/stats` | Live JSON telemetry: requests, failures, avg latency, cache hits, spend |
+| `GET` | `/stats` | Live JSON telemetry: strategy, spend, cache hits, per-provider metrics |
+| `GET` | `/logs` | Recent request history ring buffer (timestamps, status, latency, errors) |
 | `GET` | `/health` | Pings every provider's `/models` endpoint |
+| `POST` | `/admin/reload` | Hot-reloads config file without restarting the proxy |
 | `POST` | `/admin/reset` | Clears all active provider cooldowns and cached responses |
 
-## 2. CLI, Interactive Chat & Benchmarks
+## CLI Reference
 
 ```bash
-# Single prompt (with optional live token streaming)
+# List all 16 built-in provider presets
+llm-router --list-presets
+
+# Run proxy with latency-based routing and Bearer auth protection
+llm-router --serve -c router.local.json --strategy lowest_latency --api-key my-secret --db router.db
+
+# Single prompt (with live token streaming) or piped stdin
 llm-router "Summarize the CAP theorem" --stream
+git diff | llm-router "Write a concise conventional commit message"
 
-# Pipe files, logs, or git diffs straight into the router
-git diff | llm-router "Write a concise conventional commit message for these changes"
-
-# Interactive multi-turn terminal chat (supports /stats, /health, /clear, /reset, /exit)
+# Interactive multi-turn terminal chat (/stats, /health, /reload, /clear, /reset, /exit)
 llm-router --chat --stream
 
-# Benchmark latency and tokens/sec across all configured providers
-llm-router --benchmark -c config.example.json
-
-# Check reachability of all endpoints
-llm-router --health -c config.example.json
+# Benchmark latency and tokens/sec across every configured provider
+llm-router --benchmark -c router.local.json
 ```
 
-Set your provider API keys as environment variables before calling cloud endpoints:
-
-```bash
-export OPENROUTER_API_KEY="your-key"
-export NVIDIA_API_KEY="your-key"
-export GROQ_API_KEY="your-key"
-```
-
-## 3. Python Library Usage
+## Python Library Usage
 
 ```python
 from router import FallbackRouter
 
-router = FallbackRouter.from_config("config.example.json")
-
-# Standard completion with caching, budget guardrails, and automatic fallback
-response = router.chat([
-    {"role": "user", "content": "Explain exponential backoff in two sentences."}
-])
-print(f"[{response['provider']} | {response['latency_ms']} ms | cached={response['cached']}]")
-print(response["content"])
-
-# Live token streaming
-for chunk in router.chat_stream([{"role": "user", "content": "Write a haiku about Python."}]):
-    print(chunk, end="", flush=True)
-
-# Inspect live telemetry and estimated spend
-print("\n", router.get_stats())
+with FallbackRouter.from_config("config.example.json", db_path="router.db") as router:
+    res = router.chat([{"role": "user", "content": "Write a haiku about Python."}])
+    print(f"[{res['provider']} | {res['latency_ms']} ms | cached={res['cached']}]")
+    print(res["content"])
 ```
 
 ## Running Tests
 
 ```bash
-python -m unittest discover -v
+python -W error::ResourceWarning -m unittest discover -v
 ```
 
-## Roadmap
-- [x] Core fallback loop and provider schema (`v0.1`)
-- [x] Zero-dependency HTTP execution, exponential backoff, context-aware routing, SSE streaming, CLI, and GitHub Actions CI (`v0.2`)
-- [x] Local OpenAI-compatible HTTP proxy server, `Retry-After` parsing, TTL response cache, USD budget caps, interactive chat REPL, stdin piping, and provider benchmarking (`v0.3`)
-- [ ] Optional async client (`httpx` extra)
-- [ ] Weighted & latency-based dynamic routing
-- [ ] PyPI package release
+## Release History
+- `v0.1` — Core fallback loop and provider schema
+- `v0.2` — Zero-dependency HTTP execution, exponential backoff, context routing, SSE streaming, CLI, and CI
+- `v0.3` — Local OpenAI proxy, `Retry-After`, TTL cache, USD budget caps, chat REPL, piping, and benchmarks
+- `v0.4` — Full `tools` / `tool_choice` / `response_format` passthrough and per-provider cache telemetry
+- `v0.5` — 16 provider presets, native Anthropic `/v1/messages` adapter, thread safety (`RLock`), model routing, and SQLite persistence
+- `v1.0` — Dynamic routing strategies (`round_robin`, `lowest_latency`, `lowest_cost`), live web dashboard (`/dashboard`), request logs (`/logs`), Bearer proxy auth, hot reload (`/admin/reload`), and `--init` auto-config
 
 ## Contributing
 Issues, bug reports, and pull requests are welcome. Licensed under the [MIT License](LICENSE).

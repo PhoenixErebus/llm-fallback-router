@@ -1,14 +1,17 @@
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import time
 from typing import Any, Dict, List, Optional, Type
 
+from dashboard import DASHBOARD_HTML
 from router import AllProvidersFailedError, FallbackRouter, __version__
 
 
 def _build_handler(
     router: FallbackRouter,
     quiet: bool = False,
+    api_key: Optional[str] = None,
 ) -> Type[BaseHTTPRequestHandler]:
     class RouterProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -20,7 +23,7 @@ def _build_handler(
         def _send_cors_headers(self) -> None:
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
 
         def _send_json(
             self,
@@ -38,6 +41,31 @@ def _build_handler(
                     self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_html(self, status: int, html: str) -> None:
+            body = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_auth(self) -> bool:
+            if not api_key:
+                return True
+            auth = self.headers.get("Authorization", "")
+            token = ""
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+            elif self.headers.get("X-API-Key"):
+                token = self.headers.get("X-API-Key", "").strip()
+            if token and hmac.compare_digest(token, api_key):
+                return True
+            self._send_json(
+                401,
+                {"error": {"message": "Unauthorized: invalid or missing API key", "type": "authentication_error"}},
+            )
+            return False
 
         def _read_json_body(self) -> Optional[Dict[str, Any]]:
             length_str = self.headers.get("Content-Length", "0")
@@ -74,15 +102,28 @@ def _build_handler(
                     {
                         "service": "llm-fallback-router",
                         "version": __version__,
+                        "strategy": router.strategy,
+                        "auth_required": bool(api_key),
                         "signature": "Phoenix who?",
                         "endpoints": [
+                            "GET /dashboard",
                             "GET /v1/models",
                             "POST /v1/chat/completions",
                             "GET /stats",
+                            "GET /logs",
                             "GET /health",
+                            "POST /admin/reset",
+                            "POST /admin/reload",
                         ],
                     },
                 )
+                return
+
+            if path == "/dashboard":
+                self._send_html(200, DASHBOARD_HTML)
+                return
+
+            if not self._check_auth():
                 return
 
             if path == "/v1/models":
@@ -111,11 +152,17 @@ def _build_handler(
                 self._send_json(
                     200,
                     {
+                        "version": __version__,
+                        "strategy": router.strategy,
                         "total_spend_usd": router.total_spend_usd(),
                         "total_cache_hits": router.total_cache_hits(),
                         "providers": router.get_stats(),
                     },
                 )
+                return
+
+            if path == "/logs":
+                self._send_json(200, {"logs": router.get_recent_logs()})
                 return
 
             if path == "/health":
@@ -129,10 +176,21 @@ def _build_handler(
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0].rstrip("/")
 
+            if not self._check_auth():
+                return
+
             if path == "/admin/reset":
                 router.reset_cooldowns()
                 router.clear_cache()
                 self._send_json(200, {"status": "reset"})
+                return
+
+            if path == "/admin/reload":
+                try:
+                    info = router.reload_config()
+                    self._send_json(200, info)
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": f"Reload failed: {exc}"}})
                 return
 
             if path != "/v1/chat/completions":
@@ -267,9 +325,10 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8787,
     quiet: bool = False,
+    api_key: Optional[str] = None,
 ) -> ThreadingHTTPServer:
     """Create a multi-threaded OpenAI-compatible proxy server bound to host:port."""
-    handler_cls = _build_handler(router, quiet=quiet)
+    handler_cls = _build_handler(router, quiet=quiet, api_key=api_key)
     return ThreadingHTTPServer((host, port), handler_cls)
 
 
@@ -277,11 +336,16 @@ def serve(
     router: FallbackRouter,
     host: str = "127.0.0.1",
     port: int = 8787,
+    api_key: Optional[str] = None,
 ) -> None:
     """Start the proxy server and block until interrupted with Ctrl+C."""
-    server = create_server(router, host=host, port=port, quiet=False)
+    server = create_server(router, host=host, port=port, quiet=False, api_key=api_key)
     print(f"llm-fallback-router v{__version__} listening on http://{host}:{port}/v1")
-    print(f"Loaded {len(router.providers)} provider(s). Press Ctrl+C to stop.")
+    print(f"Live dashboard: http://{host}:{port}/dashboard")
+    print(
+        f"Strategy: {router.strategy} | Providers: {len(router.providers)} | "
+        f"Auth: {'enabled' if api_key else 'open'} | Press Ctrl+C to stop."
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

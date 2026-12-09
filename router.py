@@ -1,4 +1,5 @@
-from datetime import timezone
+from collections import deque
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
@@ -7,7 +8,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 from providers import (
     anthropic_stream_to_openai_chunks,
@@ -18,8 +19,10 @@ from providers import (
 from storage import SQLiteStore
 
 
-__version__ = "0.5.0"
+__version__ = "1.0.0"
 __author__ = "PhoenixErebus - Phoenix who?"
+
+VALID_STRATEGIES = ("priority", "round_robin", "lowest_latency", "lowest_cost")
 
 
 class AllProvidersFailedError(RuntimeError):
@@ -32,7 +35,7 @@ class AllProvidersFailedError(RuntimeError):
 
 
 class FallbackRouter:
-    """Zero-dependency LLM router with presets, Anthropic support, fallback, caching, budgets, and SQLite persistence."""
+    """Zero-dependency LLM router with presets, Anthropic support, routing strategies, caching, budgets, and SQLite persistence."""
 
     def __init__(
         self,
@@ -44,7 +47,14 @@ class FallbackRouter:
         cache_ttl_seconds: int = 0,
         max_budget_usd: Optional[float] = None,
         db_path: Optional[str] = None,
+        strategy: str = "priority",
+        config_path: Optional[str] = None,
+        max_log_entries: int = 100,
     ):
+        if strategy not in VALID_STRATEGIES:
+            raise ValueError(
+                f"Unknown routing strategy {strategy!r}. Valid: {', '.join(VALID_STRATEGIES)}"
+            )
         self.cooldown_seconds = cooldown_seconds
         self.max_cooldown_seconds = max_cooldown_seconds
         self.local_first = local_first
@@ -52,26 +62,22 @@ class FallbackRouter:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.max_budget_usd = max_budget_usd
         self.db_path = db_path
+        self.strategy = strategy
+        self.config_path = config_path
+
         normalized = [normalize_provider(p) for p in providers]
         self.providers = self._order_providers(normalized)
 
         self._lock = threading.RLock()
+        self._rr_index: int = 0
+        self._recent_logs: Deque[Dict[str, Any]] = deque(maxlen=max_log_entries)
         self._store: Optional[SQLiteStore] = SQLiteStore(db_path) if db_path else None
         self._cooldowns: Dict[str, float] = {}
         self._failure_counts: Dict[str, int] = {}
         self._cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._cache_hits: int = 0
         self._stats: Dict[str, Dict[str, Any]] = {
-            p["name"]: {
-                "requests": 0,
-                "successes": 0,
-                "failures": 0,
-                "total_tokens": 0,
-                "total_latency_ms": 0.0,
-                "estimated_cost_usd": 0.0,
-                "cache_hits": 0,
-            }
-            for p in self.providers
+            p["name"]: self._blank_stat() for p in self.providers
         }
         if self._store:
             saved = self._store.load_stats()
@@ -79,6 +85,18 @@ class FallbackRouter:
                 if name in self._stats:
                     self._stats[name].update(stat)
             self._cache_hits = sum(s["cache_hits"] for s in self._stats.values())
+
+    @staticmethod
+    def _blank_stat() -> Dict[str, Any]:
+        return {
+            "requests": 0,
+            "successes": 0,
+            "failures": 0,
+            "total_tokens": 0,
+            "total_latency_ms": 0.0,
+            "estimated_cost_usd": 0.0,
+            "cache_hits": 0,
+        }
 
     def close(self) -> None:
         """Close the optional SQLite persistence store if open."""
@@ -98,6 +116,7 @@ class FallbackRouter:
         cls,
         config_path: str,
         db_path: Optional[str] = None,
+        strategy: Optional[str] = None,
     ) -> "FallbackRouter":
         """Load router settings and provider list from a JSON config file."""
         with open(config_path, "r", encoding="utf-8") as f:
@@ -111,7 +130,57 @@ class FallbackRouter:
             cache_ttl_seconds=cfg.get("cache_ttl_seconds", 0),
             max_budget_usd=cfg.get("max_budget_usd"),
             db_path=db_path if db_path is not None else cfg.get("db_path"),
+            strategy=strategy if strategy is not None else cfg.get("strategy", "priority"),
+            config_path=config_path,
         )
+
+    def reload_config(self) -> Dict[str, Any]:
+        """Hot-reload providers and router settings from config_path without restarting."""
+        if not self.config_path:
+            raise ValueError("No config_path is attached to this router instance.")
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+
+        new_strategy = cfg.get("strategy", self.strategy)
+        if new_strategy not in VALID_STRATEGIES:
+            raise ValueError(
+                f"Unknown routing strategy {new_strategy!r}. Valid: {', '.join(VALID_STRATEGIES)}"
+            )
+        new_local_first = cfg.get("local_first", self.local_first)
+        normalized = [normalize_provider(p) for p in cfg.get("providers", [])]
+
+        with self._lock:
+            self.cooldown_seconds = cfg.get("cooldown_seconds", self.cooldown_seconds)
+            self.max_cooldown_seconds = cfg.get("max_cooldown_seconds", self.max_cooldown_seconds)
+            self.local_first = new_local_first
+            self.default_timeout = cfg.get("default_timeout", self.default_timeout)
+            self.cache_ttl_seconds = cfg.get("cache_ttl_seconds", self.cache_ttl_seconds)
+            self.max_budget_usd = cfg.get("max_budget_usd")
+            self.strategy = new_strategy
+            self.providers = self._order_providers(normalized)
+
+            saved = self._store.load_stats() if self._store else {}
+            active_names = {p["name"] for p in self.providers}
+            new_stats: Dict[str, Dict[str, Any]] = {}
+            for p in self.providers:
+                name = p["name"]
+                if name in self._stats:
+                    new_stats[name] = self._stats[name]
+                elif name in saved:
+                    new_stats[name] = dict(self._blank_stat(), **saved[name])
+                else:
+                    new_stats[name] = self._blank_stat()
+            self._stats = new_stats
+            for stale in list(self._cooldowns):
+                if stale not in active_names:
+                    self._cooldowns.pop(stale, None)
+                    self._failure_counts.pop(stale, None)
+            self._rr_index = 0
+            return {
+                "reloaded": True,
+                "providers": len(self.providers),
+                "strategy": self.strategy,
+            }
 
     @staticmethod
     def _is_local(provider: Dict[str, Any]) -> bool:
@@ -124,6 +193,43 @@ class FallbackRouter:
         if not self.local_first:
             return list(providers)
         return sorted(providers, key=lambda p: not self._is_local(p))
+
+    @staticmethod
+    def _provider_unit_cost(provider: Dict[str, Any]) -> float:
+        in_rate = provider.get("cost_per_1k_input")
+        out_rate = provider.get("cost_per_1k_output")
+        if in_rate is not None or out_rate is not None:
+            return float(in_rate or 0.0) + float(out_rate or 0.0)
+        return float(provider.get("cost_per_1k_tokens", 0.0) or 0.0)
+
+    def _record_log(
+        self,
+        provider: str,
+        model: str,
+        status: str,
+        latency_ms: float = 0.0,
+        tokens: int = 0,
+        cost_usd: float = 0.0,
+        error: Optional[str] = None,
+    ) -> None:
+        entry = {
+            "ts": round(time.time(), 3),
+            "time": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+            "provider": provider,
+            "model": model,
+            "status": status,
+            "latency_ms": latency_ms,
+            "tokens": tokens,
+            "cost_usd": cost_usd,
+            "error": error or "",
+        }
+        with self._lock:
+            self._recent_logs.appendleft(entry)
+
+    def get_recent_logs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return most recent request log entries, newest first."""
+        with self._lock:
+            return list(self._recent_logs)[: max(0, int(limit))]
 
     @staticmethod
     def _estimate_tokens(messages: List[Dict[str, Any]]) -> int:
@@ -370,7 +476,7 @@ class FallbackRouter:
         exclude: Optional[set] = None,
         preferred_model: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Pick the highest-priority available provider, prioritizing preferred_model if given."""
+        """Pick an eligible provider using preferred_model and active routing strategy."""
         excluded = exclude or set()
         with self._lock:
             if preferred_model and preferred_model != "auto":
@@ -378,10 +484,29 @@ class FallbackRouter:
                     if provider.get("model") == preferred_model or provider.get("name") == preferred_model:
                         if self._is_eligible(provider, estimated_tokens, excluded):
                             return provider
-            for provider in self.providers:
-                if self._is_eligible(provider, estimated_tokens, excluded):
-                    return provider
-            return None
+
+            eligible = [
+                p for p in self.providers if self._is_eligible(p, estimated_tokens, excluded)
+            ]
+            if not eligible:
+                return None
+
+            if self.strategy == "round_robin":
+                picked = eligible[self._rr_index % len(eligible)]
+                self._rr_index += 1
+                return picked
+
+            if self.strategy == "lowest_latency":
+                def _lat_key(p: Dict[str, Any]) -> float:
+                    st = self._stats.get(p["name"], {})
+                    succ = st.get("successes", 0)
+                    return (st["total_latency_ms"] / succ) if succ > 0 else 0.0
+                return min(eligible, key=_lat_key)
+
+            if self.strategy == "lowest_cost":
+                return min(eligible, key=self._provider_unit_cost)
+
+            return eligible[0]
 
     def _build_request(
         self,
@@ -462,6 +587,14 @@ class FallbackRouter:
                 self._persist_stat(cached_provider)
             hit_data["cached"] = True
             hit_data["latency_ms"] = 0.0
+            self._record_log(
+                provider=str(cached_provider or "cache"),
+                model=str(hit_data.get("model", "")),
+                status="cached",
+                latency_ms=0.0,
+                tokens=0,
+                cost_usd=0.0,
+            )
             return hit_data
 
     def chat(
@@ -544,6 +677,14 @@ class FallbackRouter:
                     tokens=total_tokens,
                     cost_usd=cost_usd,
                 )
+                self._record_log(
+                    provider=name,
+                    model=provider["model"],
+                    status="ok",
+                    latency_ms=latency_ms,
+                    tokens=total_tokens,
+                    cost_usd=cost_usd,
+                )
                 result: Dict[str, Any] = {
                     "provider": name,
                     "model": provider["model"],
@@ -563,14 +704,20 @@ class FallbackRouter:
                             self._store.set_cache(cache_key, expires_at, dict(result))
                 return result
             except urllib.error.HTTPError as exc:
+                latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 retry_after = self._parse_retry_after(getattr(exc, "headers", None))
                 detail = self._read_http_error_detail(exc)
                 self.mark_failed(name, retry_after=retry_after)
                 suffix = f" (Retry-After: {retry_after:.0f}s)" if retry_after else ""
-                errors[name] = f"HTTP {exc.code}: {exc.reason}{suffix}{detail}"
+                err_msg = f"HTTP {exc.code}: {exc.reason}{suffix}{detail}"
+                errors[name] = err_msg
+                self._record_log(name, provider["model"], "error", latency_ms=latency_ms, error=err_msg)
             except (urllib.error.URLError, TimeoutError, KeyError, ValueError) as exc:
+                latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 self.mark_failed(name)
-                errors[name] = str(exc)
+                err_msg = str(exc)
+                errors[name] = err_msg
+                self._record_log(name, provider["model"], "error", latency_ms=latency_ms, error=err_msg)
 
         raise AllProvidersFailedError(errors or {"router": "No eligible providers available"})
 
@@ -643,19 +790,26 @@ class FallbackRouter:
                             yield name, provider["model"], data_str
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 self.mark_success(name, latency_ms=latency_ms)
+                self._record_log(name, provider["model"], "ok", latency_ms=latency_ms)
                 return
             except urllib.error.HTTPError as exc:
+                latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 retry_after = self._parse_retry_after(getattr(exc, "headers", None))
                 detail = self._read_http_error_detail(exc)
                 self.mark_failed(name, retry_after=retry_after)
+                err_msg = f"HTTP {exc.code}: {exc.reason}{detail}"
+                self._record_log(name, provider["model"], "error", latency_ms=latency_ms, error=err_msg)
                 if yielded:
                     raise
-                errors[name] = f"HTTP {exc.code}: {exc.reason}{detail}"
+                errors[name] = err_msg
             except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 self.mark_failed(name)
+                err_msg = str(exc)
+                self._record_log(name, provider["model"], "error", latency_ms=latency_ms, error=err_msg)
                 if yielded:
                     raise
-                errors[name] = str(exc)
+                errors[name] = err_msg
 
         raise AllProvidersFailedError(errors or {"router": "No eligible providers available"})
 

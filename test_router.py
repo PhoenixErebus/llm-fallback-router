@@ -628,5 +628,190 @@ class TestV050Upgrades(unittest.TestCase):
         self.assertEqual(stats["total_tokens"], 100)
 
 
+class TestV100Upgrades(unittest.TestCase):
+    def test_round_robin_strategy(self):
+        router = FallbackRouter(
+            providers=[
+                {"name": "p1", "base_url": "https://a.example/v1", "model": "m1"},
+                {"name": "p2", "base_url": "https://b.example/v1", "model": "m2"},
+            ],
+            local_first=False,
+            strategy="round_robin",
+        )
+        picks = [router.select_provider()["name"] for _ in range(3)]
+        self.assertEqual(picks, ["p1", "p2", "p1"])
+
+    def test_lowest_latency_strategy(self):
+        router = FallbackRouter(
+            providers=[
+                {"name": "slow", "base_url": "https://a.example/v1", "model": "m1"},
+                {"name": "fast", "base_url": "https://b.example/v1", "model": "m2"},
+            ],
+            local_first=False,
+            strategy="lowest_latency",
+        )
+        router.mark_success("slow", latency_ms=420.0)
+        router.mark_success("fast", latency_ms=45.0)
+        self.assertEqual(router.select_provider()["name"], "fast")
+
+    def test_lowest_cost_strategy_and_validation(self):
+        router = FallbackRouter(
+            providers=[
+                {"name": "expensive", "base_url": "https://a.example/v1", "model": "m1", "cost_per_1k_input": 0.03, "cost_per_1k_output": 0.06},
+                {"name": "cheap", "base_url": "https://b.example/v1", "model": "m2", "cost_per_1k_input": 0.001, "cost_per_1k_output": 0.002},
+            ],
+            local_first=False,
+            strategy="lowest_cost",
+        )
+        self.assertEqual(router.select_provider()["name"], "cheap")
+        with self.assertRaises(ValueError):
+            FallbackRouter(providers=[], strategy="invalid_mode")
+
+    def test_recent_logs_recording(self):
+        fake_raw = {
+            "choices": [{"message": {"role": "assistant", "content": "logged"}}],
+            "usage": {"total_tokens": 12},
+        }
+        router = FallbackRouter(
+            providers=[{"name": "p1", "base_url": "https://a.example/v1", "model": "m1"}],
+            cache_ttl_seconds=60,
+        )
+        with patch.object(router, "_send_request", return_value=fake_raw):
+            router.chat([{"role": "user", "content": "hello"}])
+            router.chat([{"role": "user", "content": "hello"}])
+        logs = router.get_recent_logs()
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(logs[0]["status"], "cached")
+        self.assertEqual(logs[1]["status"], "ok")
+        self.assertEqual(logs[1]["tokens"], 12)
+
+    def test_hot_reload_config(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "cfg.json")
+            cfg1 = {
+                "strategy": "priority",
+                "local_first": False,
+                "providers": [{"name": "p1", "base_url": "https://a.example/v1", "model": "m1"}],
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg1, f)
+            router = FallbackRouter.from_config(cfg_path)
+            self.assertEqual(len(router.providers), 1)
+
+            cfg2 = {
+                "strategy": "lowest_cost",
+                "local_first": False,
+                "providers": [
+                    {"name": "p1", "base_url": "https://a.example/v1", "model": "m1"},
+                    {"name": "p2", "base_url": "https://b.example/v1", "model": "m2"},
+                ],
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg2, f)
+            info = router.reload_config()
+            self.assertTrue(info["reloaded"])
+            self.assertEqual(info["providers"], 2)
+            self.assertEqual(router.strategy, "lowest_cost")
+
+    def test_proxy_dashboard_and_logs_endpoints(self):
+        import threading
+        import urllib.request
+        from proxy import create_server
+
+        router = FallbackRouter(
+            providers=[{"name": "p1", "base_url": "https://a.example/v1", "model": "m1"}]
+        )
+        server = create_server(router, host="127.0.0.1", port=0, quiet=True)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/dashboard", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                html = resp.read().decode("utf-8")
+                self.assertIn("llm-fallback-router", html)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/logs", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("logs", data)
+        finally:
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2)
+
+    def test_proxy_bearer_auth_and_reload(self):
+        import os
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        from proxy import create_server
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "cfg.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"providers": [{"name": "p1", "base_url": "https://a.example/v1", "model": "m1"}]},
+                    f,
+                )
+            router = FallbackRouter.from_config(cfg_path)
+            server = create_server(router, host="127.0.0.1", port=0, quiet=True, api_key="top-secret")
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/dashboard", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/stats", timeout=5)
+                    self.fail("Expected HTTP 401 without API key")
+                except urllib.error.HTTPError as exc:
+                    self.assertEqual(exc.code, 401)
+                    exc.read()
+                    exc.close()
+
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/stats",
+                    headers={"Authorization": "Bearer top-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["strategy"], "priority")
+
+                reload_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/admin/reload",
+                    data=b"",
+                    headers={"X-API-Key": "top-secret"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(reload_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    rbody = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(rbody["reloaded"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=2)
+
+    def test_cli_init_config_generator(self):
+        from cli import generate_init_config
+
+        detected = generate_init_config(
+            env={"GROQ_API_KEY": "gsk_test", "ANTHROPIC_API_KEY": "sk_test"},
+            probe_local=False,
+        )
+        presets = [p["preset"] for p in detected["providers"]]
+        self.assertEqual(presets, ["anthropic", "groq"])
+
+        fallback = generate_init_config(env={}, probe_local=False)
+        self.assertEqual([p["preset"] for p in fallback["providers"]], ["ollama", "openrouter", "groq"])
+
+
 if __name__ == "__main__":
     unittest.main()

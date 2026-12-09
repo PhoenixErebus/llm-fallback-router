@@ -1,16 +1,73 @@
 import argparse
+import json
+import os
+import socket
 import sys
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
-from providers import list_presets
+from providers import PROVIDER_PRESETS, list_presets
 from proxy import serve
-from router import AllProvidersFailedError, FallbackRouter, __version__
+from router import VALID_STRATEGIES, AllProvidersFailedError, FallbackRouter, __version__
+
+
+_LOCAL_PORTS = (
+    ("ollama", 11434),
+    ("lmstudio", 1234),
+    ("vllm", 8000),
+    ("llamacpp", 8080),
+)
+
+
+def _probe_port(host: str, port: int, timeout: float = 0.2) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def generate_init_config(
+    env: Optional[Dict[str, str]] = None,
+    probe_local: bool = True,
+) -> Dict[str, Any]:
+    """Auto-detect local LLM servers and active provider API keys into a starter config."""
+    environ = env if env is not None else dict(os.environ)
+    providers: List[Dict[str, Any]] = []
+
+    if probe_local:
+        for preset_name, port in _LOCAL_PORTS:
+            if _probe_port("127.0.0.1", port):
+                providers.append({"preset": preset_name})
+
+    for preset_name in sorted(PROVIDER_PRESETS):
+        cfg = PROVIDER_PRESETS[preset_name]
+        env_var = cfg.get("api_key_env")
+        if env_var and environ.get(env_var):
+            providers.append({"preset": preset_name})
+
+    if not providers:
+        providers = [
+            {"preset": "ollama"},
+            {"preset": "openrouter"},
+            {"preset": "groq"},
+        ]
+
+    return {
+        "strategy": "priority",
+        "cooldown_seconds": 60,
+        "max_cooldown_seconds": 600,
+        "local_first": True,
+        "default_timeout": 30,
+        "cache_ttl_seconds": 300,
+        "max_budget_usd": 1.0,
+        "providers": providers,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="llm-router",
-        description="Zero-dependency LLM router, local OpenAI proxy, and benchmark CLI.",
+        description="Zero-dependency LLM router, local OpenAI proxy, live dashboard, and benchmark CLI.",
         epilog="-- Phoenix who?",
     )
     parser.add_argument(
@@ -25,9 +82,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to JSON config file (default: config.example.json).",
     )
     parser.add_argument(
+        "--init",
+        action="store_true",
+        help="Auto-detect local servers and active API keys and generate a starter config.",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=VALID_STRATEGIES,
+        default=None,
+        help="Override routing strategy (priority, round_robin, lowest_latency, lowest_cost).",
+    )
+    parser.add_argument(
         "--db",
         default=None,
         help="Optional SQLite database path to persist stats and response cache across restarts.",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Optional Bearer/X-API-Key token required by --serve (or set LLM_ROUTER_API_KEY).",
     )
     parser.add_argument(
         "--list-presets",
@@ -81,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--serve",
         action="store_true",
-        help="Start a drop-in local OpenAI-compatible HTTP proxy server.",
+        help="Start a drop-in local OpenAI-compatible HTTP proxy server and live dashboard.",
     )
     parser.add_argument(
         "--host",
@@ -123,7 +196,8 @@ def _print_health(router: FallbackRouter) -> None:
 
 def _print_stats(router: FallbackRouter) -> None:
     stats = router.get_stats()
-    print(f"\n{'PROVIDER':<20} {'REQ':>4} {'OK':>4} {'FAIL':>4} {'HITS':>5} {'AVG MS':>9} {'TOKENS':>8} {'COOLDOWN':>9}")
+    print(f"\nStrategy: {router.strategy}")
+    print(f"{'PROVIDER':<20} {'REQ':>4} {'OK':>4} {'FAIL':>4} {'HITS':>5} {'AVG MS':>9} {'TOKENS':>8} {'COOLDOWN':>9}")
     print("-" * 72)
     for name, s in stats.items():
         cd = f"{s['cooldown_remaining_s']}s" if s["cooldown_remaining_s"] > 0 else "ready"
@@ -180,7 +254,7 @@ def _run_chat_repl(
             print("Bye.")
             return 0
         if cmd == "/help":
-            print("Commands: /stats  /health  /clear  /reset  /exit\n")
+            print("Commands: /stats  /health  /reload  /clear  /reset  /exit\n")
             continue
         if cmd == "/clear":
             messages = [{"role": "system", "content": system_prompt}]
@@ -190,6 +264,13 @@ def _run_chat_repl(
             router.reset_cooldowns()
             router.clear_cache()
             print("Provider cooldowns and cache reset.\n")
+            continue
+        if cmd == "/reload":
+            try:
+                info = router.reload_config()
+                print(f"Reloaded config ({info['providers']} providers, strategy={info['strategy']}).\n")
+            except Exception as exc:
+                print(f"Reload error: {exc}\n", file=sys.stderr)
             continue
         if cmd == "/stats":
             _print_stats(router)
@@ -237,15 +318,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_presets()
         return 0
 
+    if args.init:
+        target = args.config if args.config != "config.example.json" else "router.local.json"
+        cfg = generate_init_config(probe_local=True)
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+        names = [p.get("preset") or p.get("name", "provider") for p in cfg["providers"]]
+        print(f"Wrote starter config to {target} with {len(names)} provider(s): {', '.join(names)}")
+        print(f"Next: llm-router --serve -c {target}")
+        return 0
+
     try:
-        router = FallbackRouter.from_config(args.config, db_path=args.db)
+        router = FallbackRouter.from_config(
+            args.config,
+            db_path=args.db,
+            strategy=args.strategy,
+        )
     except FileNotFoundError:
         print(f"Error: Config file not found: {args.config}", file=sys.stderr)
         return 1
 
     try:
         if args.serve:
-            serve(router, host=args.host, port=args.port)
+            proxy_key = args.api_key or os.environ.get("LLM_ROUTER_API_KEY")
+            serve(router, host=args.host, port=args.port, api_key=proxy_key)
             return 0
 
         if args.health:
