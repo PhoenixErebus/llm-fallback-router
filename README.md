@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/PhoenixErebus/llm-fallback-router/actions/workflows/tests.yml/badge.svg)](https://github.com/PhoenixErebus/llm-fallback-router/actions/workflows/tests.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
-![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-indigo.svg)
+[![PyPI](https://img.shields.io/pypi/v/llm-fallback-router)](https://pypi.org/project/llm-fallback-router/)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)
 
@@ -10,17 +10,35 @@ A **zero-dependency** Python LLM router, drop-in local OpenAI-compatible proxy s
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    A[IDE / Agent / App / CLI] --> B[llm-fallback-router Proxy]
-    B --> G[Live Dashboard /dashboard]
-    B --> C{Cache Hit? Memory / SQLite}
-    C -- Yes --> R[Instant Response]
-    C -- No --> S[Strategy Engine<br/>priority / round_robin / lowest_latency / lowest_cost]
-    S --> D[Local & Cloud Providers<br/>OpenAI + Anthropic Adapter]
-    D -- OK --> R
-    D -- 429 / 5xx / Timeout --> E[Retry-After & Backoff]
-    E --> S
+```text
+IDE / Agent / App / CLI
+          │
+          ▼
+┌─────────────────────────┐     ┌────────────────────────────┐
+│ llm-fallback-router     │────▶│ Live Dashboard (/dashboard)│
+│ Proxy                   │     └────────────────────────────┘
+└───────────┬─────────────┘
+            ▼
+   ┌───────────────────┐  Yes   ┌──────────────────┐
+   │ Cache Hit?        │───────▶│ Instant Response │◀──────┐
+   │ (Memory / SQLite) │        └──────────────────┘       │
+   └────────┬──────────┘                                   │
+            │ No                                           │ OK
+┌───────────────────────────────┐                          │
+│ Strategy Engine               │◀──────────────┐          │
+│ priority | round_robin        │               │          │
+│ lowest_latency | lowest_cost  │               │          │
+└───────────────┬───────────────┘               │          │
+                ▼                               │          │
+┌───────────────────────────────┐               │          │
+│ Local & Cloud Providers       │───────────────┼──────────┘
+│ (OpenAI + Anthropic Adapters) │               │
+└───────────────┬───────────────┘               │
+                │ 429 / 5xx / Timeout           │
+                ▼                               │
+    ┌───────────────────────┐                   │
+    │ Retry-After & Backoff │───────────────────┘
+    └───────────────────────┘
 ```
 
 ## Key Features
