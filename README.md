@@ -7,6 +7,10 @@
 ![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)
 
 A **zero-dependency** Python LLM router, drop-in local OpenAI-compatible proxy server, live web telemetry dashboard, and terminal CLI. Automatically routes and fails over across local inference servers and 16+ cloud providers (OpenAI, Anthropic Claude, Groq, OpenRouter, NVIDIA NIM, Gemini, DeepSeek, Cerebras, Ollama, LM Studio, and any custom OpenAI endpoint) when rate limits (`429`), timeouts, budget caps, or `5xx` errors hit.
+## Live Telemetry Dashboard
+
+<img width="1524" height="980" alt="llm-fallback-router1" src="https://github.com/user-attachments/assets/b32a4fcb-645f-4713-ae39-27b98d206efe" />
+<img width="1244" height="720" alt="llm-fallback-router2" src="https://github.com/user-attachments/assets/f25dab4e-3028-48b3-ad82-76bb6d77606e" />
 
 ## Architecture
 
