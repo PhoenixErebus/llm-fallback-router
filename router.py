@@ -176,6 +176,7 @@ class FallbackRouter:
                     self._cooldowns.pop(stale, None)
                     self._failure_counts.pop(stale, None)
             self._rr_index = 0
+            self.clear_cache()
             return {
                 "reloaded": True,
                 "providers": len(self.providers),
@@ -633,6 +634,7 @@ class FallbackRouter:
         estimated_tokens = self._estimate_tokens(messages)
         attempted: set = set()
         errors: Dict[str, str] = {}
+        streamed_chars = 0
 
         while True:
             with self._lock:
@@ -707,7 +709,8 @@ class FallbackRouter:
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 retry_after = self._parse_retry_after(getattr(exc, "headers", None))
                 detail = self._read_http_error_detail(exc)
-                self.mark_failed(name, retry_after=retry_after)
+                if exc.code not in (400, 422):
+                    self.mark_failed(name, retry_after=retry_after)
                 suffix = f" (Retry-After: {retry_after:.0f}s)" if retry_after else ""
                 err_msg = f"HTTP {exc.code}: {exc.reason}{suffix}{detail}"
                 errors[name] = err_msg
@@ -738,6 +741,7 @@ class FallbackRouter:
         estimated_tokens = self._estimate_tokens(messages)
         attempted: set = set()
         errors: Dict[str, str] = {}
+        streamed_chars = 0
 
         while True:
             with self._lock:
@@ -788,15 +792,21 @@ class FallbackRouter:
                                 break
                             yielded = True
                             yield name, provider["model"], data_str
-                latency_ms = round((time.perf_counter() - start) * 1000, 2)
-                self.mark_success(name, latency_ms=latency_ms)
-                self._record_log(name, provider["model"], "ok", latency_ms=latency_ms)
-                return
+                    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+                    est_completion = max(1, streamed_chars // 4) if streamed_chars > 0 else 0
+                    est_prompt = self._estimate_tokens(messages) if est_completion > 0 else 0
+                    est_total = est_prompt + est_completion
+                    est_usage = {"prompt_tokens": est_prompt, "completion_tokens": est_completion, "total_tokens": est_total}
+                    cost = self._calculate_cost(provider, est_usage)
+                    self.mark_success(name, latency_ms=latency_ms, tokens=est_total, cost_usd=cost)
+                    self._record_log(name, provider["model"], "ok", latency_ms=latency_ms, tokens=est_total, cost_usd=cost)
+                    return
             except urllib.error.HTTPError as exc:
                 latency_ms = round((time.perf_counter() - start) * 1000, 2)
                 retry_after = self._parse_retry_after(getattr(exc, "headers", None))
                 detail = self._read_http_error_detail(exc)
-                self.mark_failed(name, retry_after=retry_after)
+                if exc.code not in (400, 422):
+                    self.mark_failed(name, retry_after=retry_after)
                 err_msg = f"HTTP {exc.code}: {exc.reason}{detail}"
                 self._record_log(name, provider["model"], "error", latency_ms=latency_ms, error=err_msg)
                 if yielded:
